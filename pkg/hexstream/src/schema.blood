@@ -1,6 +1,6 @@
 namespace hexstream
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 pub const DEFAULT_SSE_PORT: u16 = 7742u16
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 5_000u64
 pub const DEFAULT_OUTBOX_CAPACITY: u64 = 512u64

@@ -180,6 +180,31 @@ priv fn check_meetings_start_response(txt: str, snap: hexstream.MeetingsSnapshot
     .None
 }
 
+priv fn check_meetings_stop_response(txt: str) -> Option<str> {
+    let .Ok(val) = try std.json.Value.parse(txt) else {
+        return .None
+    }
+    if !val.is_object() {
+        return .None
+    }
+    if val.get_view("ok") is .Some(ok_val) && ok_val.as_bool() == .Some(false) {
+        let detail = match val.get_view("error") {
+            .Some(err_val) => err_val.as_str() ?? "rejected",
+            .None => "rejected",
+        }
+        return .Some("meetings.stop rejected: $detail")
+    }
+    if val.get_view("result") is .Some(res_val) {
+        if res_val.as_str() is .Some(res) {
+            let trimmed = res.trim_start()
+            if std.text.starts_with(trimmed, "err ") || trimmed == "err" {
+                return .Some("meetings.stop failed: $trimmed")
+            }
+        }
+    }
+    .None
+}
+
 /// Calls `GET /health`, `POST /control` (`status`), and `POST /control` (`meetings.status`) ONLY.
 /// Never starts or stops recordings (enforces Standby Health-Only mode).
 /// Defaults `model_loaded` to `true` on HTTP 200 only when neither `/health` nor `/control status` reports it.
@@ -299,12 +324,17 @@ pub fn LocalApiClient.stop_meeting_if_started(
     let stop_body = hexstream.encode_meetings_stop_request(c.active_meeting_id)
     match exec_local_opt(mut c, .Post, "/control", .Some(stop_body)) {
         .Ok(resp) => {
-            if resp.status >= 200u16 && resp.status < 300u16 {
-                c.started_by_bridge = false
-                c.active_meeting_id = ""
-                return true
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                return false
             }
-            false
+            if (try resp.text()) is .Ok(txt) {
+                if check_meetings_stop_response(txt) is .Some(_) {
+                    return false
+                }
+            }
+            c.started_by_bridge = false
+            c.active_meeting_id = ""
+            true
         },
         .Err(_) => false,
     }

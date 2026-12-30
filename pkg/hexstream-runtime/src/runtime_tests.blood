@@ -429,6 +429,7 @@ priv struct MockHexState {
     model: str,
     active_id: str,
     start_override: Option<str>,
+    stop_override: Option<str>,
     saw_meetings_start: bool,
     saw_meetings_stop: bool,
     last_start_title: str,
@@ -444,6 +445,7 @@ priv fn MockHexState.new(asr: str, model: str) -> MockHexState {
         model: model.clone(),
         active_id: "",
         start_override: .None,
+        stop_override: .None,
         saw_meetings_start: false,
         saw_meetings_stop: false,
         last_start_title: "",
@@ -499,9 +501,14 @@ priv fn mock_hex_stop(mut st: MockHexState, val: view std.json.Value) -> (u16, s
     if id.len() == 0u64 || id != st.active_id {
         return (400u16, r#"{"ok":false,"error":"bad argument"}"#)
     }
-    st.last_stop_id = id.clone()
-    st.active_id = ""
-    (200u16, "{\"ok\":true,\"result\":\"ok stopped id=$id state=transcribing\"}")
+    match st.stop_override {
+        .Some(body) => (200u16, body.clone()),
+        .None => {
+            st.last_stop_id = id.clone()
+            st.active_id = ""
+            (200u16, "{\"ok\":true,\"result\":\"ok stopped id=$id state=transcribing\"}")
+        },
+    }
 }
 
 priv fn mock_hex_control(mut st: MockHexState, body_text: str) -> (u16, str) {
@@ -756,6 +763,70 @@ test "MockBloodHexClient returns HTTP 400 when meetings.start lacks title or mee
             assert http.Client.execute(bad_stop)?.status == 400u16
         }
         shared.with_mutex(|mut st: MockHexState| {
+            assert st.open_bodies == 0u64
+        })
+    }
+}
+
+test "LocalApiClient retains ownership on HTTP 200 meetings.stop error bodies and clears on success" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-v6-stop-errors")?
+        defer tmp.close_quiet()
+
+        let mismatch = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move mismatch)
+        mismatch.with_mutex(|mut st: MockHexState| {
+            st.active_id = "1798643814688"
+            st.stop_override = .Some(r#"{"ok":true,"result":"err mismatch: wrong id"}"#)
+        })
+        provide { MockBloodHexClient(mismatch) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            client.started_by_bridge = true
+            client.active_meeting_id = "1798643814688"
+            assert !client.stop_meeting_if_started()
+            assert client.started_by_bridge
+            assert client.active_meeting_id == "1798643814688"
+        }
+        mismatch.with_mutex(|mut st: MockHexState| {
+            assert st.saw_meetings_stop
+            assert st.open_bodies == 0u64
+        })
+
+        let not_ok = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move not_ok)
+        not_ok.with_mutex(|mut st: MockHexState| {
+            st.active_id = "1798643814688"
+            st.stop_override = .Some(r#"{"ok":false,"error":"stop denied"}"#)
+        })
+        provide { MockBloodHexClient(not_ok) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            client.started_by_bridge = true
+            client.active_meeting_id = "1798643814688"
+            assert !client.stop_meeting_if_started()
+            assert client.started_by_bridge
+            assert client.active_meeting_id == "1798643814688"
+        }
+        not_ok.with_mutex(|mut st: MockHexState| {
+            assert st.saw_meetings_stop
+            assert st.open_bodies == 0u64
+        })
+
+        let stopped_idle = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move stopped_idle)
+        stopped_idle.with_mutex(|mut st: MockHexState| {
+            st.active_id = "1798643814688"
+            st.stop_override = .Some(r#"{"ok":true,"result":"ok stopped id=1798643814688 state=idle"}"#)
+        })
+        provide { MockBloodHexClient(stopped_idle) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            client.started_by_bridge = true
+            client.active_meeting_id = "1798643814688"
+            assert client.stop_meeting_if_started()
+            assert !client.started_by_bridge
+            assert client.active_meeting_id == ""
+        }
+        stopped_idle.with_mutex(|mut st: MockHexState| {
+            assert st.saw_meetings_stop
             assert st.open_bodies == 0u64
         })
     }
