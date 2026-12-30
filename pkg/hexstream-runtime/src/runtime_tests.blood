@@ -198,6 +198,43 @@ test "HexTailer watches live append and completion reconciliation strictly read-
     }
 }
 
+test "HexTailer detects meeting subdirectory created after attach without restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-dyn-dir")?
+        defer tmp.close_quiet()
+        let meetings_dir = tmp.join("meetings")?
+        let state_path = tmp.join("state/state.json")?
+        std.sys.Fs.make_dir_all(meetings_dir)?
+
+        let tailer = HexTailer.new(meetings_dir, state_path)
+        defer tailer.close()
+        assert tailer.attach()
+
+        let meeting_dir = join_path(meetings_dir, "mtg_new_1")
+        std.sys.Fs.make_dir_all(meeting_dir)?
+        std.sys.Fs.write(
+            join_path(meeting_dir, "transcript.rolling.ndjson"),
+            std.bytes.of_str("{\"source\":\"system\",\"start_ms\":100,\"end_ms\":900,\"text\":\"Dynamic dir\",\"speaker\":\"s1\"}\n"),
+        )?
+
+        let events: Vec<hexstream.SinkEvent> = []
+        let saw_utterance = false
+        loop (attempt: u64 = 0u64) {
+            if attempt >= 3u64 || saw_utterance {
+                break
+            }
+            tailer.poll_batch(500u64, "ses_dyn", 1u64, mut events)
+            for ev in events {
+                if ev is .Utterance(u) && u.meeting_id == "mtg_new_1" && u.text == "Dynamic dir" {
+                    saw_utterance = true
+                }
+            }
+            continue(attempt + 1u64)
+        }
+        assert saw_utterance
+    }
+}
+
 test "LocalSseExchange enforces constant-time token auth and exact-origin CORS" {
     let health = hexstream.HexHealthStatus.default(.Dev)
     provide {

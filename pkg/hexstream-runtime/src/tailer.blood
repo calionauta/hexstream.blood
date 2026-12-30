@@ -98,32 +98,48 @@ priv fn get_decoder_index(mut t: HexTailer, meeting_id: str) -> u64 {
     idx
 }
 
-priv fn extract_meeting_id(meetings_dir: str, path: str) -> Option<(str, str)> {
+priv enum PathTarget {
+    Root,
+    MeetingDir { meeting_id: str },
+    MeetingFile { meeting_id: str, filename: str },
+    Other,
+}
+
+priv fn classify_path(meetings_dir: str, raw_path: str) -> PathTarget {
     let root = hexstream.trim_end_byte(meetings_dir, '/')
+    let path = hexstream.trim_end_byte(raw_path, '/')
+    if path == root {
+        return .Root
+    }
     if !path.starts_with(root) {
-        return .None
+        return .Other
     }
     let root_bytes = std.bytes.of_str(root)
     let path_bytes = std.bytes.of_str(path)
     let p = path_bytes.view_of()
     let root_len = root_bytes.len()
     if p.len() <= root_len + 1u64 || p[root_len] != '/' {
-        return .None
+        return .Other
     }
     let rel = p[(root_len + 1u64)..p.len()]
     let slash = std.bytes.find_byte(rel, 0u64, rel.len(), '/')
-    if slash == 0u64 || slash >= rel.len() {
-        return .None
+    if slash == 0u64 {
+        return .Other
+    }
+    if slash >= rel.len() {
+        let mid_opt: Option<str> = try std.text.from_utf8_slice(rel)
+        let .Some(meeting_id) = mid_opt else { return .Other }
+        return .MeetingDir { meeting_id }
     }
     let file_slice = rel[(slash + 1u64)..rel.len()]
     if std.bytes.find_byte(file_slice, 0u64, file_slice.len(), '/') < file_slice.len() {
-        return .None
+        return .Other
     }
     let mid_opt: Option<str> = try std.text.from_utf8_slice(rel[0u64..slash])
     let fname_opt: Option<str> = try std.text.from_utf8_slice(file_slice)
-    let .Some(meeting_id) = mid_opt else { return .None }
-    let .Some(filename) = fname_opt else { return .None }
-    .Some((meeting_id, filename))
+    let .Some(meeting_id) = mid_opt else { return .Other }
+    let .Some(filename) = fname_opt else { return .Other }
+    .MeetingFile { meeting_id, filename }
 }
 
 priv fn feed_rolling_bytes(
@@ -294,7 +310,20 @@ priv fn ingest_completed_meeting(
     t.dirty = true
 }
 
-/// Processes a single file path inside `meetings_dir` (strictly read-only).
+priv fn ingest_meeting_dir(
+    mut t: HexTailer,
+    meeting_id: str,
+    session_id: str,
+    source_epoch: u64,
+    mut out: Vec<hexstream.SinkEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let meeting_dir = join_path(t.meetings_dir, meeting_id)
+    let rolling = join_path(meeting_dir, ROLLING_FILENAME)
+    ingest_rolling_file(mut t, meeting_id, rolling, session_id, source_epoch, mut out)
+    ingest_completed_meeting(mut t, meeting_id, meeting_dir, session_id, source_epoch, mut out)
+}
+
+/// Processes a single file or meeting directory path inside `meetings_dir` (strictly read-only).
 pub fn HexTailer.process_path(
     mut t: HexTailer,
     path: str,
@@ -302,14 +331,22 @@ pub fn HexTailer.process_path(
     source_epoch: u64,
     mut out: Vec<hexstream.SinkEvent>,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let .Some((meeting_id, filename)) = extract_meeting_id(t.meetings_dir, path) else {
-        return
-    }
-    let meeting_dir = join_path(t.meetings_dir, meeting_id)
-    if filename == ROLLING_FILENAME {
-        ingest_rolling_file(mut t, meeting_id, path, session_id, source_epoch, mut out)
-    } else if filename == MANIFEST_FILENAME || filename == RECONCILED_FILENAME {
-        ingest_completed_meeting(mut t, meeting_id, meeting_dir, session_id, source_epoch, mut out)
+    match classify_path(t.meetings_dir, path) {
+        .MeetingFile { meeting_id, filename } => {
+            let meeting_dir = join_path(t.meetings_dir, meeting_id)
+            if filename == ROLLING_FILENAME {
+                ingest_rolling_file(mut t, meeting_id, path, session_id, source_epoch, mut out)
+            } else if filename == MANIFEST_FILENAME || filename == RECONCILED_FILENAME {
+                ingest_completed_meeting(mut t, meeting_id, meeting_dir, session_id, source_epoch, mut out)
+            }
+        },
+        .MeetingDir { meeting_id } => {
+            let meeting_dir = join_path(t.meetings_dir, meeting_id)
+            if dir_exists(meeting_dir) {
+                ingest_meeting_dir(mut t, meeting_id, session_id, source_epoch, mut out)
+            }
+        },
+        .Root | .Other => (),
     }
 }
 
@@ -327,12 +364,52 @@ pub fn HexTailer.scan_all(
         if entry.kind != .Dir {
             continue
         }
-        let meeting_dir = join_path(t.meetings_dir, entry.name)
-        let rolling = join_path(meeting_dir, ROLLING_FILENAME)
-        ingest_rolling_file(mut t, entry.name, rolling, session_id, source_epoch, mut out)
-        ingest_completed_meeting(mut t, entry.name, meeting_dir, session_id, source_epoch, mut out)
+        ingest_meeting_dir(mut t, entry.name, session_id, source_epoch, mut out)
     }
     t.flush_state()
+}
+
+priv fn rescan_watcher(mut t: HexTailer) needs { std.sys.Fs, std.sys.Clock } {
+    let taken = std.mem.replace(mut t.watcher, .None)
+    if move taken is .Some(w) {
+        let _ = w.rescan()
+        let old = std.mem.replace(mut t.watcher, .Some(move w))
+        if move old is .Some(prev_w) {
+            prev_w.close()
+        }
+    }
+}
+
+priv fn handle_watch_events(
+    mut t: HexTailer,
+    events: [watch.Event],
+    session_id: str,
+    source_epoch: u64,
+    mut out: Vec<hexstream.SinkEvent>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let saw_new_dir = false
+    for ev in events {
+        if ev.kind == .Delete {
+            continue
+        }
+        match classify_path(t.meetings_dir, ev.path) {
+            .Root => {
+                saw_new_dir = true
+            },
+            .MeetingDir { meeting_id } => {
+                let meeting_dir = join_path(t.meetings_dir, meeting_id)
+                if dir_exists(meeting_dir) {
+                    saw_new_dir = true
+                    ingest_meeting_dir(mut t, meeting_id, session_id, source_epoch, mut out)
+                }
+            },
+            .MeetingFile { .. } => {
+                t.process_path(ev.path, session_id, source_epoch, mut out)
+            },
+            .Other => (),
+        }
+    }
+    saw_new_dir
 }
 
 /// Waits up to `wait_ms` for OS filesystem notifications from `pkg/watch` (zero busy polling).
@@ -371,10 +448,11 @@ pub fn HexTailer.poll_batch(
         t.scan_all(session_id, source_epoch, mut out)
         return
     }
-    for ev in events {
-        if ev.kind != .Delete {
-            t.process_path(ev.path, session_id, source_epoch, mut out)
-        }
+    let saw_new_dir = handle_watch_events(mut t, events, session_id, source_epoch, mut out)
+    if saw_new_dir {
+        rescan_watcher(mut t)
+        t.scan_all(session_id, source_epoch, mut out)
+        return
     }
     t.flush_state()
 }
