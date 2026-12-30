@@ -138,6 +138,52 @@ pub fn encode_control_request(command: str) -> str {
     ob.finish().encode()
 }
 
+priv fn is_ascii_control(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7fu8
+}
+
+priv fn sanitize_meeting_title(title: str) -> str {
+    let cleaned = match std.text.find_byte_from(title, 0u64, is_ascii_control) {
+        .None => title.trim(),
+        .Some(_) => {
+            let bytes = std.bytes.of_str(title)
+            let out = std.bytes.Bytes.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() {
+                let b = bytes.byte(i)
+                if !is_ascii_control(b) {
+                    out.push_byte(b)
+                }
+            }
+            match try out.into_str() {
+                .Ok(s) => s.trim(),
+                .Err(_) => "",
+            }
+        },
+    }
+    if cleaned.len() == 0u64 { "hexstream" } else { cleaned }
+}
+
+/// Encodes a Blood Hex `POST /control` request for `meetings.start`.
+/// Strips ASCII control bytes (`< 0x20` and `0x7f`) and defaults to `"hexstream"` when trimmed title is empty.
+pub fn encode_meetings_start_request(title: str) -> str {
+    let args = std.json.object()
+    args.push("title", .Str { value: sanitize_meeting_title(title) })
+    let ob = std.json.object()
+    ob.push("command", .Str { value: "meetings.start" })
+    ob.push("args", args.finish())
+    ob.finish().encode()
+}
+
+/// Encodes a Blood Hex `POST /control` request for `meetings.stop`.
+pub fn encode_meetings_stop_request(meeting_id: str) -> str {
+    let args = std.json.object()
+    args.push("id", .Str { value: meeting_id.clone() })
+    let ob = std.json.object()
+    ob.push("command", .Str { value: "meetings.stop" })
+    ob.push("args", args.finish())
+    ob.finish().encode()
+}
+
 /// Formats one NDJSON line representing a `SinkEvent` for `hexstream watch`.
 pub fn encode_sink_event_ndjson(ev: SinkEvent, bridge_version: str) -> str {
     match ev {

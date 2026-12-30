@@ -119,7 +119,10 @@ pub fn parse_manifest(text: str, fallback_id: str) -> MeetingManifest fails { Pa
     let val = parse_json_object(text, "manifest")?
     let id = get_str_or(val, "id", fallback_id)
     let status = get_str_or(val, "status", "")
-    let started_at_ms = get_opt_i64(val, "started_at_ms")
+    let started_at_ms: Option<i64> = match get_opt_i64(val, "started_at_ms") {
+        .Some(ts) => .Some(ts),
+        .None => get_opt_i64(val, "created_at_ms"),
+    }
     let ended_at_ms = get_opt_i64(val, "ended_at_ms")
     let echo_suppressed = match get_opt_bool(val, "echo_suppressed") {
         .Some(b) => b,
@@ -257,7 +260,64 @@ pub fn parse_reconciled_ack(text: str) -> ReconciledAck fails { ParseError } {
     }
 }
 
-/// Extracts optional health fields from Blood Hex `/health` or `/capabilities`.
+priv fn get_opt_nonempty_str(v: view std.json.Value, key: str) -> Option<str> {
+    if get_opt_str(v, key) is .Some(s) {
+        if s.len() > 0u64 { return .Some(s) }
+    }
+    .None
+}
+
+priv fn extract_health_version(val: view std.json.Value) -> Option<str> {
+    if get_opt_str(val, "version") is .Some(s) {
+        return .Some(s)
+    }
+    match get_opt_u64(val, "version") {
+        .Some(n) => .Some("api-v$n"),
+        .None => .None,
+    }
+}
+
+priv fn extract_model_loaded(val: view std.json.Value) -> Option<bool> {
+    if get_opt_bool(val, "modelLoaded") is .Some(b) {
+        return .Some(b)
+    }
+    if get_opt_bool(val, "model_loaded") is .Some(b) {
+        return .Some(b)
+    }
+    let .Some(asr) = get_opt_str(val, "asr") else {
+        return .None
+    }
+    match asr.lower() {
+        "ready" => .Some(true),
+        "unavailable" | "loading" | "error" | "stopped" | "none" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn extract_model_name(val: view std.json.Value) -> Option<str> {
+    if get_opt_nonempty_str(val, "modelName") is .Some(s) {
+        return .Some(s)
+    }
+    if get_opt_nonempty_str(val, "model_name") is .Some(s) {
+        return .Some(s)
+    }
+    get_opt_nonempty_str(val, "model")
+}
+
+priv fn extract_audio_tracks(val: view std.json.Value) -> Option<str> {
+    if get_opt_nonempty_str(val, "audioTracks") is .Some(s) {
+        return .Some(s)
+    }
+    if get_opt_nonempty_str(val, "audio_tracks") is .Some(s) {
+        return .Some(s)
+    }
+    if get_opt_i64(val, "audio_sr") is .Some(sr) && sr > 0 {
+        return .Some("mic+system")
+    }
+    .None
+}
+
+/// Extracts optional health fields from Blood Hex `/health`, `/capabilities`, or `/control` (`status`).
 pub fn parse_health_response(text: str) -> HexHealthPatch {
     let .Ok(val) = try std.json.Value.parse(text) else {
         return HexHealthPatch { version: .None, model_loaded: .None, model_name: .None, audio_tracks: .None }
@@ -265,43 +325,72 @@ pub fn parse_health_response(text: str) -> HexHealthPatch {
     if !val.is_object() {
         return HexHealthPatch { version: .None, model_loaded: .None, model_name: .None, audio_tracks: .None }
     }
-    let loaded: Option<bool> = match get_opt_bool(val, "modelLoaded") {
-        .Some(b) => .Some(b),
-        .None => get_opt_bool(val, "model_loaded"),
-    }
-    let name: Option<str> = match get_opt_str(val, "modelName") {
-        .Some(s) => .Some(s),
-        .None => match get_opt_str(val, "model_name") {
-            .Some(s) => .Some(s),
-            .None => get_opt_str(val, "model"),
-        },
-    }
-    let tracks: Option<str> = match get_opt_str(val, "audioTracks") {
-        .Some(s) => .Some(s),
-        .None => get_opt_str(val, "audio_tracks"),
-    }
     HexHealthPatch {
-        version: get_opt_str(val, "version"),
-        model_loaded: loaded,
-        model_name: name,
-        audio_tracks: tracks,
+        version: extract_health_version(val),
+        model_loaded: extract_model_loaded(val),
+        model_name: extract_model_name(val),
+        audio_tracks: extract_audio_tracks(val),
     }
 }
 
 priv fn extract_meeting_id_from_view(v: view std.json.Value) -> Option<str> {
-    if get_opt_str(v, "meetingId") is .Some(s) {
-        if s.len() > 0u64 { return .Some(s) }
+    if get_opt_nonempty_str(v, "meetingId") is .Some(s) { return .Some(s) }
+    if get_opt_nonempty_str(v, "meeting_id") is .Some(s) { return .Some(s) }
+    if get_opt_nonempty_str(v, "activeMeetingId") is .Some(s) { return .Some(s) }
+    get_opt_nonempty_str(v, "id")
+}
+
+priv fn tokenize_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(s)
+    let src = bytes.view_of()
+    let at: u64 = 0u64
+    while at < src.len() {
+        at = std.text.skip_bytes(s, at, std.text.is_ascii_space)
+        if at >= src.len() {
+            break
+        }
+        let end = match std.text.find_byte_from(s, at, std.text.is_ascii_space) {
+            .Some(pos) => pos,
+            .None => src.len(),
+        }
+        if (try std.text.from_utf8_slice(src[at..end])) is .Ok(tok) {
+            out.push(tok)
+        }
+        at = end
     }
-    if get_opt_str(v, "meeting_id") is .Some(s) {
-        if s.len() > 0u64 { return .Some(s) }
+    out
+}
+
+priv fn parse_meetings_result_string(result: str) -> MeetingsSnapshot {
+    let tokens = tokenize_ascii_ws(result)
+    if tokens.len() == 0u64 || tokens[0u64] == "err" {
+        return MeetingsSnapshot { active: false, meeting_id: "" }
     }
-    if get_opt_str(v, "activeMeetingId") is .Some(s) {
-        if s.len() > 0u64 { return .Some(s) }
+    let leading_recording = tokens[0u64] == "ok" && tokens.len() >= 2u64 && tokens[1u64] == "recording"
+    let leading_stopped = tokens[0u64] == "ok" && tokens.len() >= 2u64 && tokens[1u64] == "stopped"
+    if leading_stopped {
+        return MeetingsSnapshot { active: false, meeting_id: "" }
     }
-    if get_opt_str(v, "id") is .Some(s) {
-        if s.len() > 0u64 { return .Some(s) }
+    let state_val: Option<str> = .None
+    let meeting_id = ""
+    for tok in tokens {
+        if (try std.text.strip_prefix(tok, "state=")) is .Ok(st) {
+            state_val = .Some(st)
+        } else if (try std.text.strip_prefix(tok, "id=")) is .Ok(id) {
+            if id.len() > 0u64 && id != "none" {
+                meeting_id = id
+            }
+        }
     }
-    .None
+    let active = match state_val {
+        .Some(st) => st == "recording" || st == "active",
+        .None => leading_recording,
+    }
+    if !active {
+        return MeetingsSnapshot { active: false, meeting_id: "" }
+    }
+    MeetingsSnapshot { active: true, meeting_id }
 }
 
 /// Extracts active meeting state from Blood Hex `/control` (`meetings.status`) or `meetings.start`.
@@ -311,6 +400,12 @@ pub fn parse_meetings_status(text: str) -> MeetingsSnapshot {
     }
     if !val.is_object() {
         return MeetingsSnapshot { active: false, meeting_id: "" }
+    }
+    if get_opt_bool(val, "ok") == .Some(false) {
+        return MeetingsSnapshot { active: false, meeting_id: "" }
+    }
+    if get_opt_str(val, "result") is .Some(result) {
+        return parse_meetings_result_string(result)
     }
     let active = match get_opt_bool(val, "active") {
         .Some(b) => b,

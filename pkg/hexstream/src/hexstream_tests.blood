@@ -201,3 +201,97 @@ test "encode_heartbeat_request includes sentAtMs only when positive" {
     let with_ts = std.json.Value.parse(encode_heartbeat_request(VERSION, status, 1_735_560_000_555))?
     assert with_ts.get_view("sentAtMs").get()?.as_i64().get()? == 1_735_560_000_555
 }
+
+test "parse_health_response handles integer version and blood-hex 4.0.0-beta.36 control status" {
+    let health = parse_health_response(r#"{"ok":true,"version":6}"#)
+    assert health.version == .Some("api-v6")
+    assert health.model_loaded == .None
+
+    let ready = parse_health_response(
+        r#"{"mode":"hidden","scope":"hex-pearl","motion":"glass-sonar","height_pt":28,"visible":false,"history_open":true,"asr":"ready","model":"parakeet-tdt-0.6b-v3-Q8_0.gguf","audio_sr":48000,"hfp":false,"secure_input":false,"pause_state":"running","cleanup_ready":false}"#,
+    )
+    assert ready.model_loaded == .Some(true)
+    assert ready.model_name == .Some("parakeet-tdt-0.6b-v3-Q8_0.gguf")
+    assert ready.audio_tracks == .Some("mic+system")
+
+    let unavail = parse_health_response(r#"{"asr":"unavailable","model":"","audio_sr":48000}"#)
+    assert unavail.model_loaded == .Some(false)
+    assert unavail.model_name == .None
+    assert unavail.audio_tracks == .Some("mic+system")
+
+    assert parse_health_response(r#"{"asr":"loading","audio_sr":0}"#).model_loaded == .Some(false)
+    assert parse_health_response(r#"{"asr":"error"}"#).model_loaded == .Some(false)
+    assert parse_health_response(r#"{"asr":"stopped"}"#).model_loaded == .Some(false)
+    assert parse_health_response(r#"{"asr":"none"}"#).model_loaded == .Some(false)
+    assert parse_health_response(r#"{"asr":"loading","audio_sr":0}"#).audio_tracks == .None
+
+    // Explicit modelLoaded / model_loaded boolean takes precedence over asr string.
+    let override_false = parse_health_response(r#"{"modelLoaded":false,"asr":"ready","audioTracks":"custom"}"#)
+    assert override_false.model_loaded == .Some(false)
+    assert override_false.audio_tracks == .Some("custom")
+
+    let override_true = parse_health_response(r#"{"model_loaded":true,"asr":"unavailable"}"#)
+    assert override_true.model_loaded == .Some(true)
+}
+
+test "parse_meetings_status parses blood-hex result strings and preserves structured JSON fallback" {
+    let idle = parse_meetings_status(r#"{"ok":true,"result":"state=idle id=none enabled=false"}"#)
+    assert !idle.active
+    assert idle.meeting_id == ""
+
+    let rec = parse_meetings_status(r#"{"ok":true,"result":"state=recording id=1798643814688 enabled=false"}"#)
+    assert rec.active
+    assert rec.meeting_id == "1798643814688"
+
+    let started = parse_meetings_status(r#"{"ok":true,"result":"ok recording id=1798643814688"}"#)
+    assert started.active
+    assert started.meeting_id == "1798643814688"
+
+    let stopped = parse_meetings_status(r#"{"ok":true,"result":"ok stopped id=1798643814688 state=transcribing"}"#)
+    assert !stopped.active
+    assert stopped.meeting_id == ""
+
+    let busy = parse_meetings_status(r#"{"ok":true,"result":"err busy: already recording"}"#)
+    assert !busy.active
+    assert busy.meeting_id == ""
+
+    let not_ok = parse_meetings_status(r#"{"ok":false,"active":true,"meetingId":"m_ignored"}"#)
+    assert !not_ok.active
+    assert not_ok.meeting_id == ""
+
+    let structured = parse_meetings_status(r#"{"state":"recording","meeting":{"meeting_id":"m_nested"}}"#)
+    assert structured.active
+    assert structured.meeting_id == "m_nested"
+}
+
+test "parse_manifest falls back to created_at_ms and tolerates echo_suppressed_utterances" {
+    let real = parse_manifest(
+        r#"{"schema_version":1,"id":"1798643677755","title":"DesdobraSmoke","status":"complete","created_at_ms":1798643677755,"created_tz_offset_secs":0,"ended_at_ms":1798643691723,"duration_ms":13968,"echo_suppressed_utterances":0}"#,
+        "fallback_id",
+    )?
+    assert real.id == "1798643677755"
+    assert real.status == "complete"
+    assert real.started_at_ms == .Some(1798643677755)
+    assert real.ended_at_ms == .Some(1798643691723)
+    assert real.echo_suppressed
+
+    let explicit_start = parse_manifest(
+        r#"{"id":"m2","status":"recording","started_at_ms":100,"created_at_ms":90,"echo_suppressed":false}"#,
+        "fb",
+    )?
+    assert explicit_start.started_at_ms == .Some(100)
+    assert !explicit_start.echo_suppressed
+}
+
+test "encode_meetings_start_request and encode_meetings_stop_request match blood-hex args contract" {
+    let clean = std.json.Value.parse(encode_meetings_start_request("  Desdobra\u{07}\n\tSmoke\u{7f}  "))?
+    assert clean.get_view("command").get()?.as_str().get()? == "meetings.start"
+    assert clean.get_view("args").get()?.get_view("title").get()?.as_str().get()? == "DesdobraSmoke"
+
+    let blank = std.json.Value.parse(encode_meetings_start_request("  \n\t\u{1b}  "))?
+    assert blank.get_view("args").get()?.get_view("title").get()?.as_str().get()? == "hexstream"
+
+    let stop = std.json.Value.parse(encode_meetings_stop_request("1798643814688"))?
+    assert stop.get_view("command").get()?.as_str().get()? == "meetings.stop"
+    assert stop.get_view("args").get()?.get_view("id").get()?.as_str().get()? == "1798643814688"
+}

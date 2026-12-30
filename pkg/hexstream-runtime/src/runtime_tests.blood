@@ -423,3 +423,340 @@ test "PushClient.send_heartbeat includes sentAtMs and standalone run_push reject
         assert run_push(PushOptions { direct_url: .Some("http://example.com/hook"), allow_http: false }) == 2u8
     }
 }
+
+priv struct MockHexState {
+    asr: str,
+    model: str,
+    active_id: str,
+    start_override: Option<str>,
+    saw_meetings_start: bool,
+    saw_meetings_stop: bool,
+    last_start_title: str,
+    last_stop_id: str,
+    commands: Vec<str>,
+    bodies: Vec<str>,
+    open_bodies: u64,
+}
+
+priv fn MockHexState.new(asr: str, model: str) -> MockHexState {
+    MockHexState {
+        asr: asr.clone(),
+        model: model.clone(),
+        active_id: "",
+        start_override: .None,
+        saw_meetings_start: false,
+        saw_meetings_stop: false,
+        last_start_title: "",
+        last_stop_id: "",
+        commands: [],
+        bodies: [],
+        open_bodies: 0u64,
+    }
+}
+
+priv fn mock_req_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } | .Text { data } => data.clone(),
+        .Bytes { data } => match try std.text.from_utf8_slice(data) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        },
+        .Empty => "",
+    }
+}
+
+priv fn mock_hex_start(mut st: MockHexState, val: view std.json.Value) -> (u16, str) {
+    st.saw_meetings_start = true
+    let title = match val.get_view("args") {
+        .Some(args) => match args.get_view("title") {
+            .Some(t) => t.as_str() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+    if title.trim().len() == 0u64 {
+        return (400u16, r#"{"ok":false,"error":"bad argument"}"#)
+    }
+    st.last_start_title = title
+    match st.start_override {
+        .Some(body) => (200u16, body.clone()),
+        .None => {
+            st.active_id = "1798643814688"
+            (200u16, r#"{"ok":true,"result":"ok recording id=1798643814688"}"#)
+        },
+    }
+}
+
+priv fn mock_hex_stop(mut st: MockHexState, val: view std.json.Value) -> (u16, str) {
+    st.saw_meetings_stop = true
+    let id = match val.get_view("args") {
+        .Some(args) => match args.get_view("id") {
+            .Some(i) => i.as_str() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+    if id.len() == 0u64 || id != st.active_id {
+        return (400u16, r#"{"ok":false,"error":"bad argument"}"#)
+    }
+    st.last_stop_id = id.clone()
+    st.active_id = ""
+    (200u16, "{\"ok\":true,\"result\":\"ok stopped id=$id state=transcribing\"}")
+}
+
+priv fn mock_hex_control(mut st: MockHexState, body_text: str) -> (u16, str) {
+    let .Ok(val) = try std.json.Value.parse(body_text) else {
+        return (400u16, r#"{"ok":false,"error":"bad json"}"#)
+    }
+    let cmd = match val.get_view("command") {
+        .Some(c) => c.as_str() ?? "",
+        .None => "",
+    }
+    st.commands.push(cmd.clone())
+    match cmd {
+        "status" => (
+            200u16,
+            "{\"mode\":\"hidden\",\"scope\":\"hex-pearl\",\"motion\":\"glass-sonar\",\"height_pt\":28,\"visible\":false,\"history_open\":true,\"asr\":\"${st.asr}\",\"model\":\"${st.model}\",\"audio_sr\":48000,\"hfp\":false,\"secure_input\":false,\"pause_state\":\"running\",\"cleanup_ready\":false}",
+        ),
+        "meetings.status" => {
+            if st.active_id.len() > 0u64 {
+                (200u16, "{\"ok\":true,\"result\":\"state=recording id=${st.active_id} enabled=false\"}")
+            } else {
+                (200u16, r#"{"ok":true,"result":"state=idle id=none enabled=false"}"#)
+            }
+        },
+        "meetings.start" => mock_hex_start(mut st, val),
+        "meetings.stop" => mock_hex_stop(mut st, val),
+        _ => (400u16, r#"{"ok":false,"error":"unknown command"}"#),
+    }
+}
+
+priv fn mock_hex_dispatch(mut st: MockHexState, req: http.ClientRequest) -> (u16, str) {
+    if req.method == .Get && req.url.ends_with("/health") {
+        return (200u16, r#"{"ok":true,"version":6}"#)
+    }
+    if req.method == .Post && req.url.ends_with("/control") {
+        return mock_hex_control(mut st, mock_req_body_text(req))
+    }
+    (404u16, r#"{"ok":false,"error":"not found"}"#)
+}
+
+priv layer MockBloodHexClient(
+    shared: std.sync.Shared<std.sync.Mutex<MockHexState>>,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, slot) = shared.with_mutex(|mut st: MockHexState| -> (u16, u32) {
+            let (code, body) = mock_hex_dispatch(mut st, req)
+            let idx = st.bodies.len().to_u32()
+            st.bodies.push(body)
+            st.open_bodies = st.open_bodies + 1u64
+            (code, idx)
+        })
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot, 0u32))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _gen)) = http.BodyHandle.parts(cap, handle) else {
+            return http.ClientBodyChunk { data: [], done: true }
+        }
+        let body = shared.with_mutex(|mut st: MockHexState| -> str {
+            let idx = slot.to_u64()
+            if idx >= st.bodies.len() {
+                return ""
+            }
+            let out = st.bodies[idx].clone()
+            st.bodies[idx] = ""
+            out
+        })
+        let data = std.bytes.of_str(body)
+        http.ClientBodyChunk { data, done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.unpack(cap, move handle) is .Some(_) {
+            shared.with_mutex(|mut st: MockHexState| {
+                st.open_bodies = st.open_bodies - 1u64
+            })
+        }
+    }
+    fn execute_all(
+        _reqs: [http.ClientRequest],
+        _max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        []
+    }
+}
+
+priv fn make_test_local_api() -> hexstream.LocalApiInfo {
+    hexstream.LocalApiInfo {
+        version: 6u32,
+        port: 48291u16,
+        pid: 42u64,
+        token: std.Redacted.new("tok_hex_real"),
+    }
+}
+
+test "LocalApiClient probes real blood-hex 4.0.0-beta.36 health and control status read-only" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-v6-probe")?
+        defer tmp.close_quiet()
+        let shared = std.sync.Shared.new_mutex(MockHexState.new("ready", "parakeet-tdt-0.6b-v3-Q8_0.gguf"))
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { MockBloodHexClient(shared) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            let health = client.probe_health_only(.Standby, "cmd_p")
+            assert health.hex_running
+            assert health.hex_version == "api-v6"
+            assert health.model_loaded
+            assert health.model_name == "parakeet-tdt-0.6b-v3-Q8_0.gguf"
+            assert health.audio_tracks == "mic+system"
+            assert health.active_meeting_id == ""
+        }
+        shared.with_mutex(|mut st: MockHexState| {
+            assert !st.saw_meetings_start
+            assert !st.saw_meetings_stop
+            assert st.open_bodies == 0u64
+            assert st.commands.len() == 2u64
+            assert st.commands[0u64] == "status"
+            assert st.commands[1u64] == "meetings.status"
+        })
+
+        let unavail = std.sync.Shared.new_mutex(MockHexState.new("unavailable", ""))
+        defer std.sync.Shared.release_mutex(move unavail)
+        provide { MockBloodHexClient(unavail) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            let health = client.probe_health_only(.Standby, "")
+            assert health.hex_running
+            assert health.hex_version == "api-v6"
+            assert !health.model_loaded
+            assert health.model_name == ""
+            assert health.audio_tracks == "mic+system"
+        }
+        unavail.with_mutex(|mut st: MockHexState| {
+            assert st.open_bodies == 0u64
+            assert !st.saw_meetings_start
+        })
+
+        let recording = std.sync.Shared.new_mutex(MockHexState.new("ready", "parakeet-tdt-0.6b-v3-Q8_0.gguf"))
+        defer std.sync.Shared.release_mutex(move recording)
+        recording.with_mutex(|mut st: MockHexState| {
+            st.active_id = "1798643814688"
+        })
+        provide { MockBloodHexClient(recording) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            let health = client.probe_health_only(.Standby, "")
+            assert health.hex_running
+            assert health.active_meeting_id == "1798643814688"
+            assert client.active_meeting_id == "1798643814688"
+            assert !client.started_by_bridge
+        }
+    }
+}
+
+test "LocalApiClient sends args.title on meetings.start and args.id on meetings.stop" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-v6-start-stop")?
+        defer tmp.close_quiet()
+        let shared = std.sync.Shared.new_mutex(MockHexState.new("ready", "parakeet-tdt-0.6b-v3-Q8_0.gguf"))
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { MockBloodHexClient(shared) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            assert client.start_meeting("Desdobra Smoke") == .Ok("1798643814688")
+            assert client.started_by_bridge
+            assert client.active_meeting_id == "1798643814688"
+
+            // Clear active_meeting_id to verify stop_meeting_if_started discovers it via meetings.status.
+            client.active_meeting_id = ""
+            assert client.stop_meeting_if_started()
+            assert !client.started_by_bridge
+            assert client.active_meeting_id == ""
+
+            // When meetings.status reports idle and active_meeting_id is empty, reset without calling stop.
+            client.started_by_bridge = true
+            assert !client.stop_meeting_if_started()
+            assert !client.started_by_bridge
+        }
+        shared.with_mutex(|mut st: MockHexState| {
+            assert st.last_start_title == "Desdobra Smoke"
+            assert st.last_stop_id == "1798643814688"
+            assert st.open_bodies == 0u64
+        })
+    }
+}
+
+test "LocalApiClient rejects failed meetings.start without setting started_by_bridge and honors existing recording" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-v6-errors")?
+        defer tmp.close_quiet()
+
+        let busy = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move busy)
+        busy.with_mutex(|mut st: MockHexState| {
+            st.start_override = .Some(r#"{"ok":true,"result":"err busy: already recording"}"#)
+        })
+        provide { MockBloodHexClient(busy) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            assert client.start_meeting() is .Err(_)
+            assert !client.started_by_bridge
+        }
+
+        let not_ok = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move not_ok)
+        not_ok.with_mutex(|mut st: MockHexState| {
+            st.start_override = .Some(r#"{"ok":false,"error":"bad argument"}"#)
+        })
+        provide { MockBloodHexClient(not_ok) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            assert client.start_meeting() is .Err(_)
+            assert !client.started_by_bridge
+        }
+
+        let idle_resp = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move idle_resp)
+        idle_resp.with_mutex(|mut st: MockHexState| {
+            st.start_override = .Some(r#"{"ok":true,"result":"state=idle id=none enabled=false"}"#)
+        })
+        provide { MockBloodHexClient(idle_resp) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            assert client.start_meeting() is .Err(_)
+            assert !client.started_by_bridge
+        }
+
+        let pre_existing = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move pre_existing)
+        pre_existing.with_mutex(|mut st: MockHexState| {
+            st.active_id = "1798643999999"
+        })
+        provide { MockBloodHexClient(pre_existing) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            assert client.start_meeting() == .Ok("1798643999999")
+            assert !client.started_by_bridge
+            assert !client.stop_meeting_if_started()
+        }
+        pre_existing.with_mutex(|mut st: MockHexState| {
+            assert !st.saw_meetings_start
+            assert !st.saw_meetings_stop
+            assert st.open_bodies == 0u64
+        })
+    }
+}
+
+test "MockBloodHexClient returns HTTP 400 when meetings.start lacks title or meetings.stop lacks id" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-v6-400")?
+        defer tmp.close_quiet()
+        let shared = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { MockBloodHexClient(shared) } {
+            let bad_start = http.ClientRequest.new(.Post, "http://127.0.0.1:48291/control")
+                .with_json_body(hexstream.encode_control_request("meetings.start"))
+            assert http.Client.execute(bad_start)?.status == 400u16
+
+            let bad_stop = http.ClientRequest.new(.Post, "http://127.0.0.1:48291/control")
+                .with_json_body(hexstream.encode_control_request("meetings.stop"))
+            assert http.Client.execute(bad_stop)?.status == 400u16
+        }
+        shared.with_mutex(|mut st: MockHexState| {
+            assert st.open_bodies == 0u64
+        })
+    }
+}

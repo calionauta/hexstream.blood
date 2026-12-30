@@ -138,9 +138,51 @@ priv fn apply_health_patch(
     patch.model_loaded
 }
 
-/// Calls `GET /health` and `POST /control` (`meetings.status`) ONLY.
+priv fn query_meetings_status(mut c: LocalApiClient) -> Option<hexstream.MeetingsSnapshot> needs { http.Client, std.sys.Fs } {
+    let status_body = hexstream.encode_control_request("meetings.status")
+    let .Ok(resp) = exec_local_opt(mut c, .Post, "/control", .Some(status_body)) else {
+        return .None
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .None
+    }
+    let .Ok(txt) = try resp.text() else {
+        return .None
+    }
+    .Some(hexstream.parse_meetings_status(txt))
+}
+
+priv fn check_meetings_start_response(txt: str, snap: hexstream.MeetingsSnapshot) -> Option<str> {
+    let .Ok(val) = try std.json.Value.parse(txt) else {
+        return .None
+    }
+    if !val.is_object() {
+        return .None
+    }
+    if val.get_view("ok") is .Some(ok_val) && ok_val.as_bool() == .Some(false) {
+        let detail = match val.get_view("error") {
+            .Some(err_val) => err_val.as_str() ?? "rejected",
+            .None => "rejected",
+        }
+        return .Some("meetings.start rejected: $detail")
+    }
+    if val.get_view("result") is .Some(res_val) {
+        if res_val.as_str() is .Some(res) {
+            let trimmed = res.trim_start()
+            if std.text.starts_with(trimmed, "err ") || trimmed == "err" {
+                return .Some("meetings.start failed: $trimmed")
+            }
+            if !snap.active {
+                return .Some("meetings.start did not enter recording state: $trimmed")
+            }
+        }
+    }
+    .None
+}
+
+/// Calls `GET /health`, `POST /control` (`status`), and `POST /control` (`meetings.status`) ONLY.
 /// Never starts or stops recordings (enforces Standby Health-Only mode).
-/// Defaults `model_loaded` to `true` on HTTP 200 when Blood Hex omits the field.
+/// Defaults `model_loaded` to `true` on HTTP 200 only when neither `/health` nor `/control status` reports it.
 pub fn LocalApiClient.probe_health_only(
     mut c: LocalApiClient,
     capture_mode: hexstream.CaptureMode,
@@ -157,7 +199,6 @@ pub fn LocalApiClient.probe_health_only(
                 if (try resp.text()) is .Ok(txt) {
                     explicit_model_loaded = apply_health_patch(mut status, hexstream.parse_health_response(txt))
                 }
-                status.model_loaded = explicit_model_loaded ?? true
             } else {
                 status.last_error = "local api /health returned HTTP ${resp.status}"
                 return status
@@ -168,19 +209,24 @@ pub fn LocalApiClient.probe_health_only(
             return status
         },
     }
-    let mtg_body = hexstream.encode_control_request("meetings.status")
-    if exec_local_opt(mut c, .Post, "/control", .Some(mtg_body)) is .Ok(resp) {
+    let ctrl_status_body = hexstream.encode_control_request("status")
+    if exec_local_opt(mut c, .Post, "/control", .Some(ctrl_status_body)) is .Ok(resp) {
         if resp.status >= 200u16 && resp.status < 300u16 {
             if (try resp.text()) is .Ok(txt) {
-                let snap = hexstream.parse_meetings_status(txt)
-                if snap.active {
-                    c.active_meeting_id = snap.meeting_id.clone()
-                    status.active_meeting_id = snap.meeting_id
-                } else {
-                    c.active_meeting_id = ""
-                    c.started_by_bridge = false
+                if apply_health_patch(mut status, hexstream.parse_health_response(txt)) is .Some(loaded) {
+                    explicit_model_loaded = .Some(loaded)
                 }
             }
+        }
+    }
+    status.model_loaded = explicit_model_loaded ?? true
+    if query_meetings_status(mut c) is .Some(snap) {
+        if snap.active {
+            c.active_meeting_id = snap.meeting_id.clone()
+            status.active_meeting_id = snap.meeting_id
+        } else {
+            c.active_meeting_id = ""
+            c.started_by_bridge = false
         }
     }
     status
@@ -204,32 +250,31 @@ pub fn LocalApiClient.fetch_capabilities(
 /// Sets `started_by_bridge = true` only when this bridge initiated the recording.
 pub fn LocalApiClient.start_meeting(
     mut c: LocalApiClient,
+    title: str = "hexstream",
 ) -> Result<str, str> needs { http.Client, std.sys.Fs } {
-    let status_body = hexstream.encode_control_request("meetings.status")
-    if exec_local_opt(mut c, .Post, "/control", .Some(status_body)) is .Ok(resp) {
-        if resp.status >= 200u16 && resp.status < 300u16 {
-            if (try resp.text()) is .Ok(txt) {
-                let snap = hexstream.parse_meetings_status(txt)
-                if snap.active {
-                    c.active_meeting_id = snap.meeting_id.clone()
-                    return .Ok(snap.meeting_id)
-                }
-            }
+    if query_meetings_status(mut c) is .Some(snap) {
+        if snap.active {
+            c.active_meeting_id = snap.meeting_id.clone()
+            return .Ok(snap.meeting_id)
         }
     }
-    let start_body = hexstream.encode_control_request("meetings.start")
+    let start_body = hexstream.encode_meetings_start_request(title)
     match exec_local_opt(mut c, .Post, "/control", .Some(start_body)) {
         .Ok(resp) => {
-            if resp.status >= 200u16 && resp.status < 300u16 {
-                c.started_by_bridge = true
-                if (try resp.text()) is .Ok(txt) {
-                    let snap = hexstream.parse_meetings_status(txt)
-                    c.active_meeting_id = snap.meeting_id.clone()
-                    return .Ok(snap.meeting_id)
-                }
-                return .Ok("")
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                return .Err("meetings.start returned HTTP ${resp.status}")
             }
-            .Err("meetings.start returned HTTP ${resp.status}")
+            if (try resp.text()) is .Ok(txt) {
+                let snap = hexstream.parse_meetings_status(txt)
+                if check_meetings_start_response(txt, snap) is .Some(err_msg) {
+                    return .Err(err_msg)
+                }
+                c.started_by_bridge = true
+                c.active_meeting_id = snap.meeting_id.clone()
+                return .Ok(snap.meeting_id)
+            }
+            c.started_by_bridge = true
+            .Ok("")
         },
         .Err(err) => .Err("meetings.start failed: $err"),
     }
@@ -242,7 +287,16 @@ pub fn LocalApiClient.stop_meeting_if_started(
     if !c.started_by_bridge {
         return false
     }
-    let stop_body = hexstream.encode_control_request("meetings.stop")
+    if c.active_meeting_id.len() == 0u64 {
+        if query_meetings_status(mut c) is .Some(snap) && snap.active {
+            c.active_meeting_id = snap.meeting_id
+        }
+        if c.active_meeting_id.len() == 0u64 {
+            c.started_by_bridge = false
+            return false
+        }
+    }
+    let stop_body = hexstream.encode_meetings_stop_request(c.active_meeting_id)
     match exec_local_opt(mut c, .Post, "/control", .Some(stop_body)) {
         .Ok(resp) => {
             if resp.status >= 200u16 && resp.status < 300u16 {
