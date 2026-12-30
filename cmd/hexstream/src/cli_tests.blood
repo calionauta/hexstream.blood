@@ -1,0 +1,42 @@
+namespace hexstream.cli
+
+test "parse_args handles all subcommands flags and validation errors" {
+    assert parse_args([])? == .Help
+    assert parse_args(["--help"])? == .Help
+    assert parse_args(["--version"])? == .Version
+
+    let paired = parse_args([
+        "pair",
+        "--url", "https://example.com",
+        "--code", "hxp_123",
+        "--label", "Office",
+        "--header", "x-hexstream-token",
+    ])?
+    assert paired is .Pair {
+        url: "https://example.com",
+        code: "hxp_123",
+        label: "Office",
+        auth_header: .XHexstreamToken,
+        allow_http: false,
+        ..
+    }
+
+    let served = parse_args([
+        "serve",
+        "--port", "8899",
+        "--token", "tok_abc",
+        "--allow-origin", "http://127.0.0.1:3000",
+        "--allow-origin", "http://localhost:3000",
+    ])?
+    assert served is .Serve { port: 8899u16, token: .Some("tok_abc"), .. }
+    if served is .Serve { allow_origins, .. } {
+        assert allow_origins.len() == 2u64
+        assert allow_origins[0u64] == "http://127.0.0.1:3000"
+        assert allow_origins[1u64] == "http://localhost:3000"
+    }
+
+    assert (try parse_args(["pair", "--url", "https://example.com"])) is .Err(_)
+    assert (try parse_args(["serve", "--port", "0"])) is .Err(_)
+    assert (try parse_args(["serve", "--port", "notanumber"])) is .Err(_)
+    assert (try parse_args(["unknown"])) is .Err(_)
+}

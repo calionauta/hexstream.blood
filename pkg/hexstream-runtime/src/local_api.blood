@@ -1,0 +1,250 @@
+namespace hexstream.runtime
+
+/// Client for Blood Hex's loopback Local HTTP API v6 (`127.0.0.1`).
+/// Hot-reloads `local-api.json` on 401 or connection failure and tracks `started_by_bridge`
+/// so shutdown/standby never stops a meeting the user started manually.
+pub struct LocalApiClient {
+    pub data_dir: str,
+    pub channel: hexstream.HexChannel,
+    pub api: Option<hexstream.LocalApiInfo>,
+    pub started_by_bridge: bool,
+    pub active_meeting_id: str,
+}
+
+pub fn LocalApiClient.new(
+    data_dir: str,
+    channel: hexstream.HexChannel,
+    move api: Option<hexstream.LocalApiInfo>,
+) -> LocalApiClient {
+    LocalApiClient {
+        data_dir: data_dir.clone(),
+        channel,
+        api,
+        started_by_bridge: false,
+        active_meeting_id: "",
+    }
+}
+
+priv fn local_api_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 1_500u64,
+        headers_ms: 3_000u64,
+        total_ms: 5_000u64,
+        idle_ms: 3_000u64,
+    }
+}
+
+priv fn is_retryable_local_error(err: http.ClientError) -> bool {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            .Connect { .. } | .Transport { .. } | .Timeout { .. } => true,
+            _ => false,
+        },
+        http.ClientError.Response { status, .. } => status == 401u16,
+    }
+}
+
+priv fn build_local_request(
+    info: hexstream.LocalApiInfo,
+    method: http.Method,
+    path: str,
+    json_body: Option<str>,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "http://127.0.0.1:${info.port}$path"
+    let base = http.ClientRequest.new(method, url)
+        .with_timeout(local_api_timeout())
+        .with_bearer(std.Redacted.expose(info.token))?
+    match json_body {
+        .Some(body) => base.with_json_body(body),
+        .None => base,
+    }
+}
+
+priv fn execute_local_once(
+    mut c: LocalApiClient,
+    method: http.Method,
+    path: str,
+    json_body: Option<str>,
+) -> http.ClientResponse needs { http.Client, std.sys.Fs } fails { http.ClientError, http.InvalidHeader } {
+    if c.api is .None {
+        c.api = read_local_api(c.data_dir)
+    }
+    let .Some(info) = c.api else {
+        fail http.ClientError.Request {
+            method,
+            url: "http://127.0.0.1$path",
+            kind: .Connect { detail: "local-api.json not found" },
+        }
+    }
+    let req = build_local_request(info, method, path, json_body)?
+    let resp_res = try http.Client.execute(req)
+    match resp_res {
+        .Ok(resp) => {
+            if resp.status != 401u16 {
+                return resp
+            }
+            c.api = read_local_api(c.data_dir)
+            let .Some(refreshed) = c.api else {
+                return resp
+            }
+            let retry_req = build_local_request(refreshed, method, path, json_body)?
+            http.Client.execute(retry_req)?
+        },
+        .Err(err) => {
+            if !is_retryable_local_error(err) {
+                fail err
+            }
+            c.api = read_local_api(c.data_dir)
+            let .Some(refreshed) = c.api else {
+                fail err
+            }
+            let retry_req = build_local_request(refreshed, method, path, json_body)?
+            http.Client.execute(retry_req)?
+        },
+    }
+}
+
+priv fn exec_local_opt(
+    mut c: LocalApiClient,
+    method: http.Method,
+    path: str,
+    json_body: Option<str>,
+) -> Result<http.ClientResponse, str> needs { http.Client, std.sys.Fs } {
+    try {
+        .Ok(execute_local_once(mut c, method, path, json_body)?)
+    } catch {
+        http.ClientError.Request { kind, .. } => .Err("request error: $kind"),
+        http.ClientError.Response { status, .. } => .Err("HTTP $status"),
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err("invalid header"),
+    }
+}
+
+priv fn apply_health_patch(mut status: hexstream.HexHealthStatus, patch: hexstream.HexHealthPatch) {
+    if patch.version is .Some(v) {
+        if v.len() > 0u64 { status.hex_version = v.clone() }
+    }
+    if patch.model_loaded is .Some(loaded) {
+        status.model_loaded = loaded
+    }
+    if patch.model_name is .Some(name) {
+        if name.len() > 0u64 { status.model_name = name.clone() }
+    }
+    if patch.audio_tracks is .Some(tracks) {
+        if tracks.len() > 0u64 { status.audio_tracks = tracks.clone() }
+    }
+}
+
+/// Calls `GET /health` and `POST /control` (`meetings.status`) ONLY.
+/// Never starts or stops recordings (enforces Standby Health-Only mode).
+pub fn LocalApiClient.probe_health_only(
+    mut c: LocalApiClient,
+    capture_mode: hexstream.CaptureMode,
+    last_command_id: str,
+) -> hexstream.HexHealthStatus needs { http.Client, std.sys.Fs } {
+    let status = hexstream.HexHealthStatus.default(c.channel)
+    status.capture_mode = capture_mode
+    status.last_command_id = last_command_id.clone()
+    match exec_local_opt(mut c, .Get, "/health", .None) {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                status.hex_running = true
+                if (try resp.text()) is .Ok(txt) {
+                    apply_health_patch(mut status, hexstream.parse_health_response(txt))
+                }
+            } else {
+                status.last_error = "local api /health returned HTTP ${resp.status}"
+                return status
+            }
+        },
+        .Err(err) => {
+            status.last_error = "local api unreachable: $err"
+            return status
+        },
+    }
+    let mtg_body = hexstream.encode_control_request("meetings.status")
+    if exec_local_opt(mut c, .Post, "/control", .Some(mtg_body)) is .Ok(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            if (try resp.text()) is .Ok(txt) {
+                let snap = hexstream.parse_meetings_status(txt)
+                if snap.active {
+                    c.active_meeting_id = snap.meeting_id.clone()
+                    status.active_meeting_id = snap.meeting_id
+                } else {
+                    c.active_meeting_id = ""
+                    c.started_by_bridge = false
+                }
+            }
+        }
+    }
+    status
+}
+
+/// Calls `GET /capabilities` to populate optional model/audio track details.
+pub fn LocalApiClient.fetch_capabilities(
+    mut c: LocalApiClient,
+    mut status: hexstream.HexHealthStatus,
+) needs { http.Client, std.sys.Fs } {
+    if exec_local_opt(mut c, .Get, "/capabilities", .None) is .Ok(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            if (try resp.text()) is .Ok(txt) {
+                apply_health_patch(mut status, hexstream.parse_health_response(txt))
+            }
+        }
+    }
+}
+
+/// Starts a Blood Hex meeting recording if one is not already active.
+/// Sets `started_by_bridge = true` only when this bridge initiated the recording.
+pub fn LocalApiClient.start_meeting(
+    mut c: LocalApiClient,
+) -> Result<str, str> needs { http.Client, std.sys.Fs } {
+    let status_body = hexstream.encode_control_request("meetings.status")
+    if exec_local_opt(mut c, .Post, "/control", .Some(status_body)) is .Ok(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            if (try resp.text()) is .Ok(txt) {
+                let snap = hexstream.parse_meetings_status(txt)
+                if snap.active {
+                    c.active_meeting_id = snap.meeting_id.clone()
+                    return .Ok(snap.meeting_id)
+                }
+            }
+        }
+    }
+    let start_body = hexstream.encode_control_request("meetings.start")
+    match exec_local_opt(mut c, .Post, "/control", .Some(start_body)) {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                c.started_by_bridge = true
+                if (try resp.text()) is .Ok(txt) {
+                    let snap = hexstream.parse_meetings_status(txt)
+                    c.active_meeting_id = snap.meeting_id.clone()
+                    return .Ok(snap.meeting_id)
+                }
+                return .Ok("")
+            }
+            .Err("meetings.start returned HTTP ${resp.status}")
+        },
+        .Err(err) => .Err("meetings.start failed: $err"),
+    }
+}
+
+/// Stops the active Blood Hex meeting ONLY if this bridge started it.
+pub fn LocalApiClient.stop_meeting_if_started(
+    mut c: LocalApiClient,
+) -> bool needs { http.Client, std.sys.Fs } {
+    if !c.started_by_bridge {
+        return false
+    }
+    let stop_body = hexstream.encode_control_request("meetings.stop")
+    match exec_local_opt(mut c, .Post, "/control", .Some(stop_body)) {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                c.started_by_bridge = false
+                c.active_meeting_id = ""
+                return true
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}

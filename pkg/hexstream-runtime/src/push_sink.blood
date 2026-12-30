@@ -1,0 +1,225 @@
+namespace hexstream.runtime
+
+/// HTTP push client matching the shared bridge wire contract with bounded outbox and retries.
+pub struct PushClient {
+    pub server_url: str,
+    pub token: std.Redacted<str>,
+    pub auth_header: hexstream.AuthHeaderKind,
+    pub outbox: hexstream.Outbox,
+    pub retry_attempts: u64,
+    pub retry_base_ms: u64,
+}
+
+pub fn PushClient.new(
+    server_url: str,
+    move token: std.Redacted<str>,
+    auth_header: hexstream.AuthHeaderKind,
+    outbox_capacity: u64 = hexstream.DEFAULT_OUTBOX_CAPACITY,
+) -> PushClient {
+    PushClient {
+        server_url: hexstream.trim_end_byte(server_url, '/'),
+        token,
+        auth_header,
+        outbox: hexstream.Outbox.new(outbox_capacity),
+        retry_attempts: 3u64,
+        retry_base_ms: 150u64,
+    }
+}
+
+priv fn push_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 10_000u64,
+        total_ms: 15_000u64,
+        idle_ms: 10_000u64,
+    }
+}
+
+priv fn build_retry_cfg(attempts: u64, base_ms: u64) -> http.RetryConfig {
+    let base = schedule.ms(base_ms)
+    let sched = match try schedule.exponential(base).capped(schedule.secs(5u64)) {
+        .Ok(s) => match try s.jittered(.Full) {
+            .Ok(j) => match try j.with_recurs(attempts) {
+                .Ok(r) => r,
+                .Err(_) => schedule.recurs(attempts),
+            },
+            .Err(_) => s,
+        },
+        .Err(_) => schedule.recurs(attempts),
+    }
+    http.RetryConfig {
+        schedule: sched,
+        seed: 0x48_45_58_53u64,
+        retry_non_idempotent: true,
+        respect_retry_after: true,
+    }
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 429u16 || status >= 500u16
+}
+
+priv fn post_authed_json(
+    server_url: str,
+    path: str,
+    auth_header: hexstream.AuthHeaderKind,
+    token: std.Redacted<str>,
+    body: str,
+    idempotency_key: Option<str>,
+    retry_attempts: u64,
+    retry_base_ms: u64,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${server_url}${path}"
+    let hdr_val = hexstream.auth_header_value(auth_header, std.Redacted.expose(token).to_owned())
+    let req = http.ClientRequest.post(url)
+        .with_header(auth_header.header_name(), hdr_val)?
+        .with_json_body(body)
+        .with_timeout(push_timeout())
+    let req = match idempotency_key {
+        .Some(key) => req.with_header("Idempotency-Key", key)?,
+        .None => req,
+    }
+    http.execute_with_retry(req, build_retry_cfg(retry_attempts, retry_base_ms))?
+}
+
+/// Parameters required to pair with a remote bridge server.
+@derive(Eq, Show)
+pub struct PairTarget {
+    pub server_url: str,
+    pub code: str,
+    pub label: str,
+    pub platform: str,
+}
+
+/// Pairs this host with the server using a one-time pairing code (no Bearer auth).
+pub fn pair_device(
+    target: PairTarget,
+) -> hexstream.PairResponse needs { http.Client } fails { hexstream.ParseError } {
+    let url = "${hexstream.trim_end_byte(target.server_url, '/')}/api/bridge/pair"
+    let body = hexstream.encode_pair_request(hexstream.PairRequest {
+        code: target.code.clone(),
+        label: target.label.clone(),
+        bridge_version: hexstream.VERSION,
+        platform: target.platform.clone(),
+    })
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(push_timeout())
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(err) => fail hexstream.ParseError.new("pair request failed: $err"),
+    }
+    let text = match try resp.text() {
+        .Ok(t) => t,
+        .Err(err) => fail hexstream.ParseError.new("failed reading pair response: $err"),
+    }
+    if resp.status != 200u16 {
+        fail hexstream.ParseError.new("pair failed (HTTP ${resp.status}): $text")
+    }
+    hexstream.parse_pair_response(text)?
+}
+
+/// Sends `POST /api/bridge/heartbeat` and decodes any piggybacked commands.
+pub fn PushClient.send_heartbeat(
+    c: PushClient,
+    status: hexstream.HexHealthStatus,
+) -> Result<hexstream.HeartbeatResponse, str> needs { http.Client, std.sys.Clock } {
+    let body = hexstream.encode_heartbeat_request(hexstream.VERSION, status)
+    let res: Result<http.ClientResponse, str> = try {
+        .Ok(post_authed_json(
+            c.server_url,
+            "/api/bridge/heartbeat",
+            c.auth_header,
+            c.token,
+            body,
+            .None,
+            1u64,
+            c.retry_base_ms,
+        )?)
+    } catch {
+        http.ClientError.Request { kind, .. } => .Err("request error: $kind"),
+        http.ClientError.Response { status: http_status, .. } => .Err("HTTP $http_status"),
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Err("invalid header"),
+    }
+    match res {
+        .Ok(resp) => {
+            if resp.status != 200u16 {
+                return .Err("heartbeat returned HTTP ${resp.status}")
+            }
+            let text = match try resp.text() {
+                .Ok(t) => t,
+                .Err(err) => return .Err("heartbeat decode error: $err"),
+            }
+            match try hexstream.parse_heartbeat_response(text) {
+                .Ok(hb) => .Ok(hb),
+                .Err(err) => .Err(err.message),
+            }
+        },
+        .Err(err) => .Err("heartbeat failed: $err"),
+    }
+}
+
+/// Enqueues an utterance or reconciled payload into the bounded outbox.
+pub fn PushClient.enqueue(mut c: PushClient, move item: hexstream.OutboxItem) {
+    c.outbox.enqueue(move item)
+}
+
+priv fn send_outbox_item(
+    c: PushClient,
+    item: hexstream.OutboxItem,
+) -> hexstream.SinkOutcome needs { http.Client, std.sys.Clock } {
+    let (path, body) = match item {
+        .Utterance(u) => ("/api/bridge/utterances", hexstream.encode_utterance(u)),
+        .Reconciled(r) => ("/api/bridge/reconciled", hexstream.encode_reconciled(r)),
+    }
+    let key = item.idempotency_key()
+    let outcome: hexstream.SinkOutcome = try {
+        let resp = post_authed_json(
+            c.server_url,
+            path,
+            c.auth_header,
+            c.token,
+            body,
+            .Some(key),
+            c.retry_attempts,
+            c.retry_base_ms,
+        )?
+        // Contract: HTTP 200 ALWAYS clears the outbox item regardless of `accepted` or `reason`.
+        if resp.status == 200u16 {
+            hexstream.SinkOutcome.Delivered
+        } else if is_retryable_status(resp.status) {
+            hexstream.SinkOutcome.Retryable
+        } else {
+            hexstream.SinkOutcome.Fatal
+        }
+    } catch {
+        http.ClientError.Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Transport { .. } | .Timeout { .. } | .BodyRead { .. } => .Retryable,
+            _ => .Fatal,
+        },
+        http.ClientError.Response { status, .. } => if is_retryable_status(status) { .Retryable } else { .Fatal },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Fatal,
+    }
+    outcome
+}
+
+/// Flushes queued outbox items in FIFO order.
+/// Stops on the first retryable error so ordering is preserved for the next flush cycle.
+/// Returns the number of items removed from the outbox.
+pub fn PushClient.flush(mut c: PushClient) -> u64 needs { http.Client, std.sys.Clock } {
+    let drained: u64 = 0u64
+    loop {
+        let outcome = match c.outbox.peek() {
+            .Some(item) => send_outbox_item(c, item.clone()),
+            .None => break,
+        }
+        match outcome {
+            .Delivered | .Fatal => {
+                let _ = c.outbox.pop_front()
+                drained += 1u64
+            },
+            .Retryable => break,
+        }
+    }
+    drained
+}

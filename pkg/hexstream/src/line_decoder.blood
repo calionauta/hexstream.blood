@@ -1,0 +1,115 @@
+namespace hexstream
+
+/// Incremental line framer for append-only NDJSON files.
+/// Buffers partial trailing lines until `\n` arrives so concurrent writers never cause partial parses.
+pub struct LineDecoder {
+    pending: Vec<u8>,
+    max_line_bytes: u64,
+    discarding_oversize: bool,
+    dropped_oversize_lines: u64,
+}
+
+pub fn LineDecoder.new(max_line_bytes: u64 = DEFAULT_MAX_LINE_BYTES) -> LineDecoder {
+    let limit = if max_line_bytes == 0u64 { DEFAULT_MAX_LINE_BYTES } else { max_line_bytes }
+    LineDecoder {
+        pending: [],
+        max_line_bytes: limit,
+        discarding_oversize: false,
+        dropped_oversize_lines: 0u64,
+    }
+}
+
+pub fn LineDecoder.reset(mut d: LineDecoder) {
+    d.pending = []
+    d.discarding_oversize = false
+}
+
+pub fn LineDecoder.pending_len(d: LineDecoder) -> u64 {
+    d.pending.len()
+}
+
+pub fn LineDecoder.dropped_oversize_count(d: LineDecoder) -> u64 {
+    d.dropped_oversize_lines
+}
+
+priv fn finalize_line(bytes: [u8]) -> Option<str> fails { ParseError } {
+    let end = if bytes.len() > 0u64 && bytes[bytes.len() - 1u64] == '\r' {
+        bytes.len() - 1u64
+    } else {
+        bytes.len()
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let slice = bytes[0u64..end]
+    let text = match try std.bytes.validate_utf8(slice) {
+        .Ok(_) => {
+            let owned: Vec<u8> = []
+            owned.reserve(end)
+            owned.push_bytes(slice)
+            match try owned.to_str() {
+                .Ok(s) => s,
+                .Err(err) => fail ParseError.new("utf-8 decode failed: $err"),
+            }
+        },
+        .Err(err) => fail ParseError.new("invalid utf-8 in transcript line: $err"),
+    }
+    if text.trim().len() == 0u64 {
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn append_fragment(mut d: LineDecoder, frag: [u8]) {
+    if d.discarding_oversize {
+        return
+    }
+    if d.pending.len() + frag.len() > d.max_line_bytes {
+        d.pending = []
+        d.discarding_oversize = true
+        d.dropped_oversize_lines += 1u64
+        return
+    }
+    d.pending.push_bytes(frag)
+}
+
+/// Feeds raw bytes from `read_at` and appends complete non-blank UTF-8 lines to `out`.
+/// Uses `std.bytes.find_byte` SIMD scanning for newlines.
+pub fn LineDecoder.feed(
+    mut d: LineDecoder,
+    chunk: [u8],
+    mut out: Vec<str>,
+) fails { ParseError } {
+    let n = chunk.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break
+        }
+        let nl = std.bytes.find_byte(chunk, pos, n, '\n')
+        if nl == n {
+            append_fragment(mut d, chunk[pos..n])
+            break
+        }
+        let frag = chunk[pos..nl]
+        if d.discarding_oversize {
+            d.discarding_oversize = false
+            continue(nl + 1u64)
+        }
+        if d.pending.len() + frag.len() > d.max_line_bytes {
+            d.pending = []
+            d.dropped_oversize_lines += 1u64
+            continue(nl + 1u64)
+        }
+        let line_opt = if d.pending.len() == 0u64 {
+            finalize_line(frag)?
+        } else {
+            d.pending.push_bytes(frag)
+            let combined = std.mem.replace(mut d.pending, [])
+            finalize_line(combined)?
+        }
+        if line_opt is .Some(line) {
+            out.push(line)
+        }
+        continue(nl + 1u64)
+    }
+}

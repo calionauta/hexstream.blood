@@ -1,0 +1,9 @@
+namespace hexstream.runtime
+
+/// Writes a `SinkEvent` as a single NDJSON line to stdout.
+pub fn emit_stdout_event(ev: hexstream.SinkEvent) needs { std.sys.Stdio } {
+    let line = hexstream.encode_sink_event_ndjson(ev, hexstream.VERSION)
+    if (try std.sys.Stdio.write_out(line)) is .Err(err) {
+        std.sys.Stdio.eprintln("hexstream: stdout write failed: $err")
+    }
+}

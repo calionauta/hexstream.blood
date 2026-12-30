@@ -1,0 +1,70 @@
+namespace hexstream
+
+/// Event produced by the Blood Hex tailer and routed to stdout, push HTTP, or localhost SSE sinks.
+@derive(Eq, Show)
+pub enum SinkEvent {
+    Utterance(Utterance),
+    MeetingStarted { meeting_id: str, session_id: str, at_ms: i64 },
+    MeetingEnded { meeting_id: str, session_id: str, at_ms: i64 },
+    MeetingReconciled(ReconciledPayload),
+    Health(HexHealthStatus),
+}
+
+/// Outcome of attempting to deliver a single event to a sink.
+@derive(Eq, Show, Copy)
+pub enum SinkOutcome {
+    Delivered,
+    Retryable,
+    Fatal,
+}
+
+/// Builds a normalized wire `Utterance` from a raw Blood Hex chunk.
+/// `emitted_at_ms` must be the caller's wall-clock Unix epoch ms, distinct from meeting-relative `start_ms`/`end_ms`.
+pub fn build_utterance(
+    meeting_id: str,
+    session_id: str,
+    source_epoch: u64,
+    seq: u64,
+    chunk: RawChunk,
+    emitted_at_ms: i64,
+) -> Utterance {
+    let event_id = format_event_id(meeting_id, chunk.source, chunk.start_ms, seq)
+    Utterance {
+        event_id,
+        session_id: session_id.clone(),
+        meeting_id: meeting_id.clone(),
+        source_epoch,
+        role: chunk.source.role(),
+        speaker: chunk.speaker.clone(),
+        start_ms: chunk.start_ms,
+        end_ms: chunk.end_ms,
+        emitted_at_ms,
+        text: chunk.text.clone(),
+        is_final: true,
+        seq,
+    }
+}
+
+/// Builds a `ReconciledPayload` from Blood Hex's post-meeting `transcript.ndjson` chunks.
+pub fn build_reconciled_payload(
+    meeting_id: str,
+    session_id: str,
+    source_epoch: u64,
+    echo_suppressed: bool,
+    chunks: [RawChunk],
+    emitted_at_ms: i64,
+) -> ReconciledPayload {
+    let utterances: Vec<Utterance> = []
+    utterances.reserve(chunks.len())
+    for i in 0u64..chunks.len() {
+        let seq = i + 1u64
+        utterances.push(build_utterance(meeting_id, session_id, source_epoch, seq, chunks[i], emitted_at_ms))
+    }
+    ReconciledPayload {
+        meeting_id: meeting_id.clone(),
+        session_id: session_id.clone(),
+        echo_suppressed,
+        utterance_count: utterances.len(),
+        utterances,
+    }
+}

@@ -1,0 +1,103 @@
+namespace hexstream.runtime
+
+pub const MAX_LOCAL_API_BYTES: u64 = 16_384u64
+
+/// Candidate Blood Hex state directory and channel.
+@derive(Eq, Show)
+pub struct HexCandidate {
+    pub channel: hexstream.HexChannel,
+    pub data_dir: str,
+}
+
+/// Discovered Blood Hex installation (strictly read-only).
+pub struct DiscoveredHex {
+    pub channel: hexstream.HexChannel,
+    pub data_dir: str,
+    pub meetings_dir: str,
+    pub api: Option<hexstream.LocalApiInfo>,
+}
+
+/// Builds the ordered list of Blood Hex data directory candidates.
+/// Priority: explicit `--data-dir` / `HEX_DATA_DIR`, `~/.blood-hex-dev`, `~/.blood-hex`,
+/// then optional read-only Hex 3 fallback directories.
+pub fn candidate_data_dirs(override_dir: Option<str>) -> Vec<HexCandidate> needs { std.sys.Env } {
+    let out: Vec<HexCandidate> = []
+    if override_dir is .Some(explicit) {
+        let trimmed = explicit.trim()
+        if trimmed.len() > 0u64 {
+            out.push(HexCandidate { channel: .Dev, data_dir: trimmed })
+            return out
+        }
+    }
+    if env_opt("HEX_DATA_DIR") is .Some(env_dir) {
+        out.push(HexCandidate { channel: .Dev, data_dir: env_dir })
+        return out
+    }
+    if env_opt("HOME") is .Some(home) {
+        out.push(HexCandidate { channel: .Dev, data_dir: join_path(home, ".blood-hex-dev") })
+        out.push(HexCandidate { channel: .Release, data_dir: join_path(home, ".blood-hex") })
+        let xdg = match env_opt("XDG_DATA_HOME") {
+            .Some(d) => join_path(d, "hex"),
+            .None => join_path(home, ".local/share/hex"),
+        }
+        out.push(HexCandidate { channel: .Hex3, data_dir: xdg })
+        out.push(HexCandidate { channel: .Hex3, data_dir: join_path(home, "Library/Application Support/hex") })
+    }
+    if env_opt("APPDATA") is .Some(appdata) {
+        out.push(HexCandidate { channel: .Hex3, data_dir: join_path(appdata, "hex") })
+    }
+    out
+}
+
+/// Reads and validates `<data_dir>/local-api.json` strictly read-only.
+pub fn read_local_api(data_dir: str) -> Option<hexstream.LocalApiInfo> needs { std.sys.Fs } {
+    let path = join_path(data_dir, "local-api.json")
+    let text_opt: Option<str> = try read_text_readonly(path, MAX_LOCAL_API_BYTES)
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    match try hexstream.parse_local_api_info(text) {
+        .Ok(info) => .Some(info),
+        .Err(_) => .None,
+    }
+}
+
+/// Resolves the `meetings` directory inside a Blood Hex data dir.
+pub fn meetings_dir_for(data_dir: str) -> str {
+    join_path(data_dir, "meetings")
+}
+
+/// Discovers the best available Blood Hex data dir without creating or modifying any files.
+pub fn discover_hex(override_dir: Option<str>) -> Option<DiscoveredHex> needs { std.sys.Env, std.sys.Fs } {
+    let candidates = candidate_data_dirs(override_dir)
+    let fallback: Option<HexCandidate> = .None
+    for cand in candidates {
+        if !dir_exists(cand.data_dir) {
+            continue
+        }
+        let api = read_local_api(cand.data_dir)
+        let meetings_dir = meetings_dir_for(cand.data_dir)
+        if api is .Some(_) {
+            return .Some(DiscoveredHex {
+                channel: cand.channel,
+                data_dir: cand.data_dir.clone(),
+                meetings_dir,
+                api,
+            })
+        }
+        if fallback is .None && dir_exists(meetings_dir) {
+            fallback = .Some(cand.clone())
+        } else if fallback is .None {
+            fallback = .Some(cand.clone())
+        }
+    }
+    match fallback {
+        .Some(cand) => .Some(DiscoveredHex {
+            channel: cand.channel,
+            data_dir: cand.data_dir.clone(),
+            meetings_dir: meetings_dir_for(cand.data_dir),
+            api: read_local_api(cand.data_dir),
+        }),
+        .None => .None,
+    }
+}

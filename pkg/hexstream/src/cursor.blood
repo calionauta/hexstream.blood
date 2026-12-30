@@ -1,0 +1,147 @@
+namespace hexstream
+
+/// Filesystem identity used to detect file rotation or replacement.
+@derive(Eq, Show, Copy)
+pub struct FileIdentity {
+    pub dev: u64,
+    pub inode: u64,
+    pub inode_hi: u64,
+}
+
+pub fn FileIdentity.zero() -> FileIdentity {
+    FileIdentity { dev: 0u64, inode: 0u64, inode_hi: 0u64 }
+}
+
+/// Persistent tail position for a single Blood Hex meeting directory.
+@derive(Eq, Show)
+pub struct MeetingCursor {
+    pub meeting_id: str,
+    pub dev: u64,
+    pub inode: u64,
+    pub inode_hi: u64,
+    pub offset: u64,
+    pub next_seq: u64,
+    pub started_emitted: bool,
+    pub ended_emitted: bool,
+    pub reconciled_sent: bool,
+}
+
+pub fn MeetingCursor.new(meeting_id: str, id: FileIdentity) -> MeetingCursor {
+    MeetingCursor {
+        meeting_id: meeting_id.clone(),
+        dev: id.dev,
+        inode: id.inode,
+        inode_hi: id.inode_hi,
+        offset: 0u64,
+        next_seq: 1u64,
+        started_emitted: false,
+        ended_emitted: false,
+        reconciled_sent: false,
+    }
+}
+
+/// Returns `true` when the rolling transcript file was rotated (inode/dev changed) or truncated.
+pub fn needs_cursor_reset(prev: MeetingCursor, current_id: FileIdentity, file_len: u64) -> bool {
+    if prev.dev != current_id.dev || prev.inode != current_id.inode || prev.inode_hi != current_id.inode_hi {
+        return true
+    }
+    file_len < prev.offset
+}
+
+/// Persistent cursor table stored in hexstream's own state dir (never inside Blood Hex's data dir).
+@derive(Eq, Show)
+pub struct CursorState {
+    pub version: u32,
+    pub meetings: Vec<MeetingCursor>,
+}
+
+pub fn CursorState.empty() -> CursorState {
+    CursorState { version: 1u32, meetings: [] }
+}
+
+pub fn CursorState.find_index(st: CursorState, meeting_id: str) -> Option<u64> {
+    for i in 0u64..st.meetings.len() {
+        if st.meetings[i].meeting_id == meeting_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn CursorState.get_or_insert_index(mut st: CursorState, meeting_id: str, id: FileIdentity) -> u64 {
+    if st.find_index(meeting_id) is .Some(idx) {
+        return idx
+    }
+    let idx = st.meetings.len()
+    st.meetings.push(MeetingCursor.new(meeting_id, id))
+    idx
+}
+
+pub fn encode_cursor_state(st: CursorState) -> str {
+    let items: buf<std.json.Value> = std.buf.new()
+    for m in st.meetings {
+        let ob = std.json.object()
+        ob.push("meetingId", .Str { value: m.meeting_id.clone() })
+        ob.push("dev", std.json.Value.from_u64(m.dev))
+        ob.push("inode", std.json.Value.from_u64(m.inode))
+        ob.push("inodeHi", std.json.Value.from_u64(m.inode_hi))
+        ob.push("offset", std.json.Value.from_u64(m.offset))
+        ob.push("nextSeq", std.json.Value.from_u64(m.next_seq))
+        ob.push("startedEmitted", .Bool { value: m.started_emitted })
+        ob.push("endedEmitted", .Bool { value: m.ended_emitted })
+        ob.push("reconciledSent", .Bool { value: m.reconciled_sent })
+        items.push(ob.finish())
+    }
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_u64(st.version.to_u64()))
+    root.push("meetings", .List { items })
+    root.finish().encode()
+}
+
+priv fn decode_meeting_cursor(v: view std.json.Value) -> MeetingCursor fails { ParseError } {
+    let .Some(id_v) = v.get_view("meetingId") else {
+        fail ParseError.new("cursor entry missing meetingId")
+    }
+    let .Some(meeting_id) = id_v.as_str() else {
+        fail ParseError.new("cursor entry meetingId must be a string")
+    }
+    let dev = match v.get_view("dev") { .Some(f) => f.as_u64() ?? 0u64, .None => 0u64 }
+    let inode = match v.get_view("inode") { .Some(f) => f.as_u64() ?? 0u64, .None => 0u64 }
+    let inode_hi = match v.get_view("inodeHi") { .Some(f) => f.as_u64() ?? 0u64, .None => 0u64 }
+    let offset = match v.get_view("offset") { .Some(f) => f.as_u64() ?? 0u64, .None => 0u64 }
+    let raw_seq = match v.get_view("nextSeq") { .Some(f) => f.as_u64() ?? 1u64, .None => 1u64 }
+    let next_seq = if raw_seq == 0u64 { 1u64 } else { raw_seq }
+    let started = match v.get_view("startedEmitted") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let ended = match v.get_view("endedEmitted") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let reconciled = match v.get_view("reconciledSent") { .Some(f) => f.as_bool() ?? false, .None => false }
+    MeetingCursor {
+        meeting_id,
+        dev,
+        inode,
+        inode_hi,
+        offset,
+        next_seq,
+        started_emitted: started,
+        ended_emitted: ended,
+        reconciled_sent: reconciled,
+    }
+}
+
+pub fn decode_cursor_state(text: str) -> CursorState fails { ParseError } {
+    let val = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(err) => fail ParseError.new("invalid state JSON: $err"),
+    }
+    if !val.is_object() {
+        fail ParseError.new("state JSON must be an object")
+    }
+    let meetings: Vec<MeetingCursor> = []
+    if val.get_view("meetings") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(item) && item.is_object() {
+                meetings.push(decode_meeting_cursor(item)?)
+            }
+        }
+    }
+    CursorState { version: 1u32, meetings }
+}

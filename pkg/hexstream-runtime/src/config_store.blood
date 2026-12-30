@@ -1,0 +1,172 @@
+namespace hexstream.runtime
+
+pub const MAX_CONFIG_BYTES: u64 = 65_536u64
+pub const MAX_STATE_BYTES: u64 = 4_194_304u64
+
+/// Paired bridge configuration persisted with mode `0o600` (never in Blood Hex's data dir).
+pub struct BridgeConfig {
+    pub server_url: str,
+    pub device_id: str,
+    pub token: std.Redacted<str>,
+    pub label: str,
+    pub policy: str,
+    pub heartbeat_interval_ms: u64,
+    pub auth_header: hexstream.AuthHeaderKind,
+    pub allow_http: bool,
+    pub data_dir: Option<str>,
+}
+
+/// Resolves the config file path (`$HEXSTREAM_CONFIG` or `~/.config/hexstream/config.json`).
+pub fn resolve_config_path(override_path: Option<str>) -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    if override_path is .Some(p) {
+        let t = p.trim()
+        if t.len() > 0u64 { return t }
+    }
+    if env_opt("HEXSTREAM_CONFIG") is .Some(env_p) {
+        return env_p
+    }
+    if env_opt("XDG_CONFIG_HOME") is .Some(xdg) {
+        return join_path(xdg, "hexstream/config.json")
+    }
+    if env_opt("HOME") is .Some(home) {
+        return join_path(home, ".config/hexstream/config.json")
+    }
+    fail hexstream.ParseError.new("cannot determine config path (set HEXSTREAM_CONFIG or HOME)")
+}
+
+/// Resolves the persistent tailer cursor path (`$HEXSTREAM_STATE` or `~/.config/hexstream/state.json`).
+pub fn resolve_state_path(override_path: Option<str>) -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    if override_path is .Some(p) {
+        let t = p.trim()
+        if t.len() > 0u64 { return t }
+    }
+    if env_opt("HEXSTREAM_STATE") is .Some(env_p) {
+        return env_p
+    }
+    if env_opt("XDG_STATE_HOME") is .Some(xdg) {
+        return join_path(xdg, "hexstream/state.json")
+    }
+    if env_opt("HOME") is .Some(home) {
+        return join_path(home, ".config/hexstream/state.json")
+    }
+    fail hexstream.ParseError.new("cannot determine state path (set HEXSTREAM_STATE or HOME)")
+}
+
+pub fn encode_bridge_config(cfg: BridgeConfig) -> str {
+    let ob = std.json.object()
+    ob.push("serverUrl", .Str { value: cfg.server_url.clone() })
+    ob.push("deviceId", .Str { value: cfg.device_id.clone() })
+    ob.push("token", .Str { value: std.Redacted.expose(cfg.token).to_owned() })
+    ob.push("label", .Str { value: cfg.label.clone() })
+    ob.push("policy", .Str { value: cfg.policy.clone() })
+    ob.push("heartbeatIntervalMs", std.json.Value.from_u64(cfg.heartbeat_interval_ms))
+    ob.push("authHeader", .Str { value: cfg.auth_header.as_str() })
+    ob.push("allowHttp", .Bool { value: cfg.allow_http })
+    if cfg.data_dir is .Some(dir) {
+        ob.push("dataDir", .Str { value: dir.clone() })
+    }
+    ob.finish().encode()
+}
+
+priv fn cfg_str(v: view std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn cfg_req_str(v: view std.json.Value, key: str) -> str fails { hexstream.ParseError } {
+    let .Some(f) = v.get_view(key) else {
+        fail hexstream.ParseError.new("config missing required string field '$key'")
+    }
+    let .Some(s) = f.as_str() else {
+        fail hexstream.ParseError.new("config field '$key' must be a string")
+    }
+    if s.len() == 0u64 {
+        fail hexstream.ParseError.new("config field '$key' must not be empty")
+    }
+    s
+}
+
+pub fn decode_bridge_config(text: str) -> BridgeConfig fails { hexstream.ParseError } {
+    let val = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(err) => fail hexstream.ParseError.new("invalid config JSON: $err"),
+    }
+    if !val.is_object() {
+        fail hexstream.ParseError.new("config JSON must be an object")
+    }
+    let server_url = cfg_req_str(val, "serverUrl")?
+    let device_id = cfg_req_str(val, "deviceId")?
+    let token = cfg_req_str(val, "token")?
+    let label = cfg_str(val, "label", "")
+    let policy = cfg_str(val, "policy", "hex_meet")
+    let raw_iv = match val.get_view("heartbeatIntervalMs") {
+        .Some(f) => f.as_u64() ?? hexstream.DEFAULT_HEARTBEAT_INTERVAL_MS,
+        .None => hexstream.DEFAULT_HEARTBEAT_INTERVAL_MS,
+    }
+    let auth_header: hexstream.AuthHeaderKind = match hexstream.AuthHeaderKind.from_str(cfg_str(val, "authHeader", "bearer")) {
+        .Some(k) => k,
+        .None => .Bearer,
+    }
+    let allow_http = match val.get_view("allowHttp") {
+        .Some(f) => f.as_bool() ?? false,
+        .None => false,
+    }
+    let data_dir: Option<str> = match val.get_view("dataDir") {
+        .Some(f) => match f.as_str() {
+            .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    BridgeConfig {
+        server_url,
+        device_id,
+        token: std.Redacted.new(move token),
+        label,
+        policy,
+        heartbeat_interval_ms: if raw_iv == 0u64 { hexstream.DEFAULT_HEARTBEAT_INTERVAL_MS } else { raw_iv },
+        auth_header,
+        allow_http,
+        data_dir,
+    }
+}
+
+/// Saves `BridgeConfig` atomically with mode `0o600`.
+pub fn save_bridge_config(
+    path: str,
+    cfg: BridgeConfig,
+) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let payload = encode_bridge_config(cfg)
+    write_private_atomic(path, payload)?
+}
+
+/// Loads `BridgeConfig` from disk.
+pub fn load_bridge_config(
+    path: str,
+) -> BridgeConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, hexstream.ParseError } {
+    let text = read_text_readonly(path, MAX_CONFIG_BYTES)?
+    decode_bridge_config(text)?
+}
+
+/// Loads `CursorState` from disk, returning empty state when missing or unreadable.
+pub fn load_cursor_state(path: str) -> hexstream.CursorState needs { std.sys.Fs } {
+    let text_opt: Option<str> = try read_text_readonly(path, MAX_STATE_BYTES)
+    let .Some(text) = text_opt else {
+        return hexstream.CursorState.empty()
+    }
+    match try hexstream.decode_cursor_state(text) {
+        .Ok(st) => st,
+        .Err(_) => hexstream.CursorState.empty(),
+    }
+}
+
+/// Persists `CursorState` atomically with mode `0o600`.
+pub fn save_cursor_state(
+    path: str,
+    st: hexstream.CursorState,
+) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let payload = hexstream.encode_cursor_state(st)
+    write_private_atomic(path, payload)?
+}

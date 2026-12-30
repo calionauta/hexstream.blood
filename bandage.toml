@@ -1,0 +1,8 @@
+entry = [
+    "hexstream.cli.main",
+]
+
+public_packages = ["hexstream"]
+
+[complexity]
+max = 25

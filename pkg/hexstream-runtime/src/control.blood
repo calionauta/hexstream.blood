@@ -1,0 +1,121 @@
+namespace hexstream.runtime
+
+/// Bridge control state machine enforcing Standby Health-Only mode and command deduplication.
+pub struct BridgeController {
+    pub capture_mode: hexstream.CaptureMode,
+    pub bound_session_id: str,
+    pub active_source: str,
+    pub source_epoch: u64,
+    pub last_command_id: str,
+    pub deduper: hexstream.CommandDeduper,
+}
+
+pub fn BridgeController.new() -> BridgeController {
+    BridgeController {
+        capture_mode: .Standby,
+        bound_session_id: "",
+        active_source: "none",
+        source_epoch: 0u64,
+        last_command_id: "",
+        deduper: hexstream.CommandDeduper.new(),
+    }
+}
+
+/// Applies one command from either SSE or heartbeat piggyback, returning `true` when executed.
+/// Standby Health-Only invariant: `meetings.start` is NEVER called unless `capture.start` arrives
+/// (or `session.bound` explicitly specifies `captureMode: "active"`).
+pub fn BridgeController.apply_command(
+    mut ctrl: BridgeController,
+    cmd: hexstream.BridgeCommand,
+    mut local_api: LocalApiClient,
+) -> bool needs { http.Client, std.sys.Fs } {
+    if !ctrl.deduper.record_if_new(cmd.command_id) {
+        return false
+    }
+    if cmd.command_id.len() > 0u64 {
+        ctrl.last_command_id = cmd.command_id.clone()
+    }
+    if cmd.session_id is .Some(sid) {
+        ctrl.bound_session_id = sid.clone()
+    }
+    if cmd.active_source is .Some(src) {
+        ctrl.active_source = src.clone()
+    }
+    if cmd.source_epoch is .Some(epoch) {
+        ctrl.source_epoch = epoch
+    }
+    match cmd.kind {
+        .Ready => {
+            if cmd.capture_mode is .Some(mode) {
+                ctrl.capture_mode = mode
+            }
+        },
+        .SessionBound => {
+            if cmd.capture_mode is .Some(mode) {
+                ctrl.capture_mode = mode
+                if mode == .Active {
+                    let _ = local_api.start_meeting()
+                } else {
+                    let _ = local_api.stop_meeting_if_started()
+                }
+            }
+        },
+        .CaptureStart => {
+            ctrl.capture_mode = .Active
+            let _ = local_api.start_meeting()
+        },
+        .CaptureStandby => {
+            ctrl.capture_mode = .Standby
+            let _ = local_api.stop_meeting_if_started()
+        },
+        .CapturePause => {
+            ctrl.capture_mode = .Paused
+            let _ = local_api.stop_meeting_if_started()
+        },
+        .CaptureStop => {
+            ctrl.capture_mode = .Standby
+            let _ = local_api.stop_meeting_if_started()
+        },
+        .Unknown => (),
+    }
+    true
+}
+
+/// Applies all piggybacked commands from a heartbeat response through the same deduplicator.
+pub fn BridgeController.apply_heartbeat_response(
+    mut ctrl: BridgeController,
+    resp: hexstream.HeartbeatResponse,
+    mut local_api: LocalApiClient,
+) needs { http.Client, std.sys.Fs } {
+    if resp.bound_session_id.len() > 0u64 {
+        ctrl.bound_session_id = resp.bound_session_id.clone()
+    }
+    if resp.active_source.len() > 0u64 {
+        ctrl.active_source = resp.active_source.clone()
+    }
+    if resp.source_epoch > 0u64 {
+        ctrl.source_epoch = resp.source_epoch
+    }
+    for cmd in resp.commands {
+        let _ = ctrl.apply_command(cmd, mut local_api)
+    }
+}
+
+/// Reads SSE commands once from `GET /api/bridge/commands` and forwards parsed commands to `on_cmd`.
+pub fn consume_command_stream_once(
+    server_url: str,
+    auth_header: hexstream.AuthHeaderKind,
+    token: std.Redacted<str>,
+    last_event_id: Option<str>,
+    opts: SseStreamOptions,
+    on_cmd: hexstream.BridgeCommand -> bool,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${hexstream.trim_end_byte(server_url, '/')}/api/bridge/commands"
+    let req = build_sse_request(url, auth_header, std.Redacted.expose(token), last_event_id)?
+    stream_sse_events(req, opts, |ev: http.SseEvent| -> bool {
+        match try hexstream.parse_bridge_command(ev.event, ev.data) {
+            .Ok(cmd) => on_cmd(cmd),
+            .Err(_) => true,
+        }
+    })?
+}

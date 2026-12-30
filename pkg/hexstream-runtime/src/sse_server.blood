@@ -1,0 +1,176 @@
+namespace hexstream.runtime
+
+pub const LOCAL_SSE_TOPIC: str = "events"
+
+const ROUTE_HEALTH_GET: u32 = 1u32
+const ROUTE_HEALTH_OPTIONS: u32 = 2u32
+const ROUTE_EVENTS_GET: u32 = 3u32
+const ROUTE_EVENTS_OPTIONS: u32 = 4u32
+
+pub shareable service SseServerState {
+    fn verify_token(candidate: str) -> bool
+    fn match_origin(origin: Option<str>) -> Option<str>
+    fn health_json() -> str
+}
+
+priv fn new_health_mutex(h: hexstream.HexHealthStatus) -> std.sync.Mutex<hexstream.HexHealthStatus> {
+    std.sync.Mutex.new(h.clone())
+}
+
+/// In-memory `SseServerState` layer keeping the token redacted and constant-time checked.
+pub layer SseServerState.Live(
+    token: std.Redacted<str>,
+    allow_origins: Vec<str>,
+    initial_health: hexstream.HexHealthStatus,
+): SseServerState {
+    let health_store: std.sync.Mutex<hexstream.HexHealthStatus> = new_health_mutex(initial_health)
+    fn verify_token(candidate: str) -> bool {
+        if candidate.len() == 0u64 {
+            return false
+        }
+        std.Redacted.eq_str(token, candidate)
+    }
+    fn match_origin(origin: Option<str>) -> Option<str> {
+        hexstream.extract_origin_match(origin, allow_origins)
+    }
+    fn health_json() -> str {
+        health_store.with(|mut h: hexstream.HexHealthStatus| -> str {
+            hexstream.encode_health_event(hexstream.VERSION, h)
+        })
+    }
+}
+
+priv fn extract_sse_token(req: http.Request) -> str {
+    if req.bearer() is .Some(bearer) {
+        return bearer
+    }
+    let query_bytes = req.query()
+    if query_bytes.len() == 0u64 {
+        return ""
+    }
+    let owned: Vec<u8> = []
+    owned.push_bytes(query_bytes)
+    let .Ok(query) = try owned.to_str() else {
+        return ""
+    }
+    let tok_opt: Option<str> = try std.url.query_param(query, "token")
+    tok_opt ?? ""
+}
+
+priv fn apply_cors_headers(
+    move resp: http.Response,
+    matched_origin: Option<str>,
+) -> http.Response {
+    let out = resp.with_header("Vary", "Origin")
+    match matched_origin {
+        .Some(origin) => out
+            .with_header("Access-Control-Allow-Origin", origin)
+            .with_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type"),
+        .None => out,
+    }
+}
+
+priv fn apply_cors_head(
+    move head: http.ResponseHead,
+    matched_origin: Option<str>,
+) -> http.ResponseHead {
+    let out = match try head.with_header("Vary", "Origin") {
+        .Ok(h) => h,
+        .Err(_) => http.ResponseHead.sse(),
+    }
+    match matched_origin {
+        .Some(origin) => match try out.with_header("Access-Control-Allow-Origin", origin) {
+            .Ok(h) => h,
+            .Err(_) => http.ResponseHead.sse(),
+        },
+        .None => out,
+    }
+}
+
+priv fn handle_preflight(req: http.Request) -> http.Response needs { SseServerState } {
+    let matched = SseServerState.match_origin(req.header("Origin"))
+    apply_cors_headers(http.Response.no_content(), matched)
+}
+
+priv fn handle_health(req: http.Request) -> http.Response needs { SseServerState } {
+    let matched = SseServerState.match_origin(req.header("Origin"))
+    let body = SseServerState.health_json()
+    let resp = http.Response.ok(body).with_content_type("application/json")
+    apply_cors_headers(move resp, matched)
+}
+
+priv fn handle_events_stream(
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.Outcome needs { SseServerState, http.SseHub } {
+    let matched = SseServerState.match_origin(req.header("Origin"))
+    let candidate = extract_sse_token(req)
+    if !SseServerState.verify_token(candidate) {
+        let resp = http.Response.error_json(401u16, "unauthorized", "invalid or missing stream token")
+        return .Reply(apply_cors_headers(move resp, matched))
+    }
+    let head = apply_cors_head(http.ResponseHead.sse(), matched)
+    if http.SseHub.subscribe(meta.conn_id, LOCAL_SSE_TOPIC) {
+        let health = SseServerState.health_json()
+        let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "health", id: "", data: health })
+    }
+    .Sse { head, config: http.SseConfig { heartbeat_ms: 15_000u64 } }
+}
+
+/// `http.Exchange` implementing `GET /health`, `GET /events`, and exact-origin CORS preflights.
+pub layer LocalSseExchange: http.Exchange needs { SseServerState, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", ROUTE_HEALTH_GET)?
+        b.add(.Options, "/health", ROUTE_HEALTH_OPTIONS)?
+        b.add_stream(.Get, "/events", ROUTE_EVENTS_GET)?
+        b.add(.Options, "/events", ROUTE_EVENTS_OPTIONS)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match req.route_id() {
+            ROUTE_HEALTH_GET => .Reply(handle_health(req)),
+            ROUTE_HEALTH_OPTIONS | ROUTE_EVENTS_OPTIONS => .Reply(handle_preflight(req)),
+            ROUTE_EVENTS_GET => handle_events_stream(meta, req),
+            _ => .Reply(http.Response.status_json(404u16)),
+        }
+    }
+}
+
+/// Converts a `SinkEvent` to an `http.SseFrame` matching the shared localhost SSE contract.
+pub fn sink_event_to_sse_frame(ev: hexstream.SinkEvent) -> http.SseFrame {
+    match ev {
+        .Utterance(u) => http.SseFrame {
+            event: "utterance",
+            id: u.event_id.clone(),
+            data: hexstream.encode_utterance(u),
+        },
+        .MeetingStarted { meeting_id, session_id, at_ms } => http.SseFrame {
+            event: "meeting.started",
+            id: "",
+            data: hexstream.encode_meeting_event("meeting.started", meeting_id, session_id, at_ms),
+        },
+        .MeetingEnded { meeting_id, session_id, at_ms } => http.SseFrame {
+            event: "meeting.ended",
+            id: "",
+            data: hexstream.encode_meeting_event("meeting.ended", meeting_id, session_id, at_ms),
+        },
+        .MeetingReconciled(r) => http.SseFrame {
+            event: "meeting.reconciled",
+            id: "reconciled:${r.meeting_id}",
+            data: hexstream.encode_reconciled(r),
+        },
+        .Health(h) => http.SseFrame {
+            event: "health",
+            id: "",
+            data: hexstream.encode_health_event(hexstream.VERSION, h),
+        },
+    }
+}
+
+/// Publishes a `SinkEvent` to all connected localhost SSE subscribers.
+pub fn publish_sse_event(ev: hexstream.SinkEvent) -> u64 needs { http.SseHub } {
+    if !http.SseHub.is_active() {
+        return 0u64
+    }
+    http.SseHub.publish(LOCAL_SSE_TOPIC, sink_event_to_sse_frame(ev))
+}

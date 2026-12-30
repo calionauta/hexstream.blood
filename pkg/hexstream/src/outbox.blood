@@ -1,0 +1,93 @@
+namespace hexstream
+
+/// Item queued in the bounded outbound delivery outbox.
+@derive(Eq, Show)
+pub enum OutboxItem {
+    Utterance(Utterance),
+    Reconciled(ReconciledPayload),
+}
+
+pub fn OutboxItem.idempotency_key(item: OutboxItem) -> str {
+    match item {
+        .Utterance(u) => u.event_id.clone(),
+        .Reconciled(r) => "reconciled:${r.meeting_id}",
+    }
+}
+
+/// Bounded FIFO queue buffering outbound HTTP deliveries while disconnected.
+/// Drops the oldest entry when full to keep memory bounded during prolonged outages.
+pub struct Outbox {
+    capacity: u64,
+    items: Vec<OutboxItem>,
+    head: u64,
+    dropped: u64,
+}
+
+pub fn Outbox.new(capacity: u64 = DEFAULT_OUTBOX_CAPACITY) -> Outbox {
+    let cap = if capacity == 0u64 { DEFAULT_OUTBOX_CAPACITY } else { capacity }
+    Outbox { capacity: cap, items: [], head: 0u64, dropped: 0u64 }
+}
+
+pub fn Outbox.len(q: Outbox) -> u64 {
+    q.items.len() - q.head
+}
+
+pub fn Outbox.is_empty(q: Outbox) -> bool {
+    q.len() == 0u64
+}
+
+pub fn Outbox.dropped_count(q: Outbox) -> u64 {
+    q.dropped
+}
+
+priv fn compact_outbox(mut q: Outbox) {
+    if q.head == 0u64 {
+        return
+    }
+    let next: Vec<OutboxItem> = []
+    let rem = q.items.len() - q.head
+    next.reserve(rem)
+    for i in q.head..q.items.len() {
+        next.push(q.items[i].clone())
+    }
+    q.items = next
+    q.head = 0u64
+}
+
+pub fn Outbox.enqueue(mut q: Outbox, move item: OutboxItem) {
+    if q.len() >= q.capacity {
+        q.head += 1u64
+        q.dropped += 1u64
+    }
+    if q.head > 0u64 && q.head * 2u64 >= q.items.len() {
+        compact_outbox(mut q)
+    }
+    q.items.push(move item)
+}
+
+pub fn Outbox.peek(q: Outbox) -> Option<view OutboxItem> from { q } {
+    if q.head >= q.items.len() {
+        return .None
+    }
+    .Some(q.items[q.head])
+}
+
+pub fn Outbox.pop_front(mut q: Outbox) -> Option<OutboxItem> {
+    if q.head >= q.items.len() {
+        return .None
+    }
+    let item = q.items[q.head].clone()
+    q.head += 1u64
+    if q.head == q.items.len() {
+        q.items = []
+        q.head = 0u64
+    } else if q.head >= q.capacity / 2u64 && q.head > 32u64 {
+        compact_outbox(mut q)
+    }
+    .Some(item)
+}
+
+pub fn Outbox.clear(mut q: Outbox) {
+    q.items = []
+    q.head = 0u64
+}

@@ -1,0 +1,134 @@
+// BLOOD_COMPAT_WORKAROUND(0.0.28):
+// Incremental SSE command-stream reader using `http.HttpStream` directly for cleartext `http://`
+// endpoints while delegating `https://` and offline stub tests to `http.Client.open` + `read_body`.
+//
+// Upstream `anomalyco/blood` 0.0.28 blockers:
+// 1. `http.Client.Reactor` still triggers a `worker_violation` refusal inside threaded hosts
+//    (`http:http.bound_server_turn` at `server/server.blood:620:38`).
+// 2. `http.Tls` (`tls_service.blood:95`) is not marked `shareable`, so a `shareable layer: http.Client`
+//    cannot store TLS streams across `open`/`read_body`/`close_body`.
+//
+// Sunset condition:
+// Collapse `stream_sse_events` to `http.Client.Reactor` (or `http.Client.open` once streaming is
+// shareable across TLS and threaded reactors).
+namespace hexstream.runtime
+
+/// Builds an authenticated `GET` SSE request with `Accept: text/event-stream` and optional `Last-Event-ID`.
+pub fn build_sse_request(
+    url: str,
+    auth_header: hexstream.AuthHeaderKind,
+    token: str,
+    last_event_id: Option<str>,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.get(url)
+        .with_header("Accept", "text/event-stream")?
+        .with_header("Cache-Control", "no-cache")?
+        .with_header(auth_header.header_name(), hexstream.auth_header_value(auth_header, token))?
+        .with_timeout(http.ClientTimeout.streaming())
+    match last_event_id {
+        .Some(id) => if id.len() > 0u64 { req.with_header("Last-Event-ID", id)? } else { req },
+        .None => req,
+    }
+}
+
+priv fn stream_cleartext_sse(
+    req: http.ClientRequest,
+    allow_private_ips: bool,
+    on_event: http.SseEvent -> bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
+    let cfg = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips,
+        read_chunk_bytes: http.STREAM_READ_CHUNK_BYTES,
+        max_head_bytes: http.MAX_REPLY_HEAD,
+        max_body_bytes: .None,
+    }
+    let stream = provide { http.TlsNone } {
+        http.HttpStream.open(req, cfg)?
+    }
+    defer {
+        provide { http.TlsNone } {
+            http.HttpStream.close(move stream)
+        }
+    }
+    let status = http.HttpStream.status(stream)
+    if status < 200u16 || status >= 300u16 {
+        fail http.ClientError.Response {
+            method: req.method,
+            url: req.url.clone(),
+            status,
+            headers: http.HttpStream.headers(stream),
+            body: [],
+            kind: .Status,
+        }
+    }
+    provide { http.TlsNone } {
+        http.HttpStream.for_each_sse(mut stream, on_event)?
+    }
+}
+
+priv fn stream_client_sse(
+    req: http.ClientRequest,
+    on_event: http.SseEvent -> bool,
+) needs { http.Client } fails { http.ClientError } {
+    let opened = http.Client.open(req)?
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer {
+        let _ = try http.Client.close_body(move body)
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail http.ClientError.Response {
+            method: req.method,
+            url: req.url.clone(),
+            status,
+            headers,
+            body: [],
+            kind: .Status,
+        }
+    }
+    let parser = http.SseParser {}
+    loop {
+        let chunk = http.Client.read_body(mut body, http.STREAM_READ_CHUNK_BYTES)?
+        let http.ClientBodyChunk { data, done } = move chunk
+        if data.len() > 0u64 {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(data)
+            let keep = match try parser.feed(b, 0u64, b.len(), on_event) {
+                .Ok(k) => k,
+                .Err(_) => fail http.ClientError.Request {
+                    method: req.method,
+                    url: req.url.clone(),
+                    kind: .BodyRead { detail: "invalid SSE frame" },
+                },
+            }
+            if !keep {
+                break
+            }
+        }
+        if done {
+            break
+        }
+    }
+}
+
+/// Transport options controlling SSE command streaming behavior.
+@derive(Eq, Show, Copy)
+pub struct SseStreamOptions {
+    pub use_direct_cleartext: bool = true,
+    pub allow_private_ips: bool = false,
+}
+
+/// Streams SSE events from `req`.
+/// When `opts.use_direct_cleartext` is `true` and `req.url` is `http://`, uses `http.HttpStream` directly;
+/// otherwise delegates to `http.Client.open`/`read_body` (used for HTTPS and `http.Client.Stub` tests).
+pub fn stream_sse_events(
+    req: http.ClientRequest,
+    opts: SseStreamOptions,
+    on_event: http.SseEvent -> bool,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
+    if opts.use_direct_cleartext && hexstream.is_cleartext_http_url(req.url) {
+        stream_cleartext_sse(req, opts.allow_private_ips, on_event)?
+        return
+    }
+    stream_client_sse(req, on_event)?
+}

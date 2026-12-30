@@ -1,0 +1,11 @@
+.blood/
+*.o
+*.a
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+build/
+/hexstream

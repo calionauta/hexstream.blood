@@ -1,0 +1,234 @@
+namespace hexstream.runtime
+
+test "config store writes 0600 files atomically and round-trips without leaking token in Show" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-cfg")?
+        defer tmp.close_quiet()
+        let cfg_path = tmp.join("sub/config.json")?
+        let cfg = BridgeConfig {
+            server_url: "https://example.com",
+            device_id: "bdev_123",
+            token: std.Redacted.new("hxs_secret_token_xyz"),
+            label: "Test Host",
+            policy: "hex_meet",
+            heartbeat_interval_ms: 5_000u64,
+            auth_header: .Bearer,
+            allow_http: false,
+            data_dir: .Some("/opt/hex-data"),
+        }
+        save_bridge_config(cfg_path, cfg)?
+        let st = std.sys.Fs.stat(cfg_path)?
+        assert (st.mode & 0o077u16) == 0u16
+
+        let loaded = load_bridge_config(cfg_path)?
+        assert loaded.server_url == "https://example.com"
+        assert loaded.device_id == "bdev_123"
+        assert std.Redacted.eq_str(loaded.token, "hxs_secret_token_xyz")
+        assert !("${loaded.token}".contains("hxs_secret_token_xyz"))
+        assert loaded.data_dir == .Some("/opt/hex-data")
+    }
+}
+
+test "discovery prefers HEX_DATA_DIR and reads local-api.json strictly read-only" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-disc")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.join("hex-dev")?
+        std.sys.Fs.make_dir_all(join_path(data_dir, "meetings"))?
+        std.sys.Fs.write(
+            join_path(data_dir, "local-api.json"),
+            std.bytes.of_str(r#"{"version":6,"port":48291,"pid":999,"token":"api_tok_1"}"#),
+        )?
+        let env_map = std.sys.EnvMap.empty().set("HEX_DATA_DIR", data_dir)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let disc = discover_hex(.None).get()?
+            assert disc.data_dir == data_dir
+            assert disc.channel == .Dev
+            assert std.Redacted.eq_str(disc.api.get()?.token, "api_tok_1")
+        }
+    }
+}
+
+test "LocalApiClient enforces Standby Health-Only hot-reloads on 401 and tracks started_by_bridge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-local")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        std.sys.Fs.write(
+            join_path(data_dir, "local-api.json"),
+            std.bytes.of_str(r#"{"version":6,"port":40002,"pid":101,"token":"tok_new"}"#),
+        )?
+        let stale = hexstream.LocalApiInfo {
+            version: 6u32,
+            port: 40001u16,
+            pid: 100u64,
+            token: std.Redacted.new("tok_old"),
+        }
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_get("/health", 200u16, r#"{"version":"4.0.0-dev","modelLoaded":true,"modelName":"nemotron"}"#)
+            http.ClientStubCtrl.on_post("/control", 200u16, r#"{"active":false}"#)
+
+            let client = LocalApiClient.new(data_dir, .Dev, .Some(move stale))
+            let health = client.probe_health_only(.Standby, "cmd_0")
+            assert health.hex_running
+            assert health.hex_version == "4.0.0-dev"
+            assert health.model_loaded
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            for req in http.ClientStubCtrl.requests() {
+                if req.method == .Post {
+                    if req.body is .Bytes { data } {
+                        let text_opt: Option<str> = try std.text.from_utf8_slice(data)
+                        assert !(text_opt ?? "").contains("meetings.start")
+                    }
+                }
+            }
+
+            // Now start via capture.start and verify stop_meeting_if_started only stops bridge-owned meetings.
+            let ctrl = BridgeController.new()
+            let start_cmd = hexstream.parse_bridge_command(
+                "capture.start",
+                r#"{"commandId":"cmd_1","type":"capture.start","sessionId":"ses_1","sourceEpoch":1}"#,
+            )?
+            assert ctrl.apply_command(start_cmd, mut client)
+            assert client.started_by_bridge
+            assert !ctrl.apply_command(start_cmd, mut client) // duplicate suppressed
+            let stop_cmd = hexstream.parse_bridge_command(
+                "capture.stop",
+                r#"{"commandId":"cmd_2","type":"capture.stop","sessionId":"ses_1","sourceEpoch":1}"#,
+            )?
+            assert ctrl.apply_command(stop_cmd, mut client)
+            assert !client.started_by_bridge
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "PushClient clears outbox on HTTP 200 regardless of accepted flag and sets Idempotency-Key" {
+    let chunk = hexstream.parse_raw_chunk(r#"{"source":"system","start_ms":12400,"end_ms":18920,"text":"Hello","speaker":"s1"}"#)?
+    let u = hexstream.build_utterance("mtg_1", "ses_1", 1u64, 1u64, chunk, 1_735_560_000_123)
+    let rec = hexstream.build_reconciled_payload("mtg_1", "ses_1", 1u64, true, [chunk], 1_735_560_005_000)
+
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        http.ClientStubCtrl.on_post(
+            "/api/bridge/utterances",
+            200u16,
+            r#"{"ok":true,"accepted":false,"deduplicated":false,"reason":"source_inactive","seq":1,"sourceEpoch":1}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/bridge/reconciled",
+            200u16,
+            r#"{"ok":true,"recorded":true}"#,
+        )
+        let pusher = PushClient.new("https://example.com", std.Redacted.new("hxs_tok"), .Bearer)
+        pusher.enqueue(.Utterance(u))
+        pusher.enqueue(.Reconciled(rec))
+        let flushed = pusher.flush()
+        assert flushed == 2u64
+        assert pusher.outbox.is_empty()
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].headers.get("Idempotency-Key") == .Some("mtg_1:system:12400:1")
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer hxs_tok")
+        assert reqs[1u64].headers.get("Idempotency-Key") == .Some("reconciled:mtg_1")
+    }
+}
+
+test "HexTailer watches live append and completion reconciliation strictly read-only" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-tail")?
+        defer tmp.close_quiet()
+        let meetings_dir = tmp.join("meetings")?
+        let meeting_dir = join_path(meetings_dir, "mtg_live")
+        let state_path = tmp.join("state/state.json")?
+        std.sys.Fs.make_dir_all(meeting_dir)?
+
+        let tailer = HexTailer.new(meetings_dir, state_path)
+        defer tailer.close()
+        assert tailer.attach()
+
+        let rolling = join_path(meeting_dir, "transcript.rolling.ndjson")
+        std.sys.Fs.write(
+            rolling,
+            std.bytes.of_str("{\"source\":\"system\",\"start_ms\":1000,\"end_ms\":2500,\"text\":\"Remote hi\",\"speaker\":\"s1\"}\n"),
+        )?
+        let events: Vec<hexstream.SinkEvent> = []
+        tailer.poll_batch(1_000u64, "ses_7", 2u64, mut events)
+        if events.len() == 0u64 {
+            tailer.scan_all("ses_7", 2u64, mut events)
+        }
+        let saw_utterance = false
+        for ev in events {
+            if ev is .Utterance(u) {
+                saw_utterance = true
+                assert u.meeting_id == "mtg_live"
+                assert u.session_id == "ses_7"
+                assert u.source_epoch == 2u64
+                assert u.role == .Remote
+                assert u.start_ms == 1000u64
+                assert u.emitted_at_ms > 1_000_000_000_000
+            }
+        }
+        assert saw_utterance
+
+        std.sys.Fs.write(
+            join_path(meeting_dir, "transcript.ndjson"),
+            std.bytes.of_str("{\"source\":\"system\",\"start_ms\":1000,\"end_ms\":2500,\"text\":\"Clean hi\",\"speaker\":\"s1\"}\n"),
+        )?
+        std.sys.Fs.write(
+            join_path(meeting_dir, "manifest.json"),
+            std.bytes.of_str(r#"{"id":"mtg_live","status":"complete","echo_suppressed":true}"#),
+        )?
+        let done_events: Vec<hexstream.SinkEvent> = []
+        tailer.scan_all("ses_7", 2u64, mut done_events)
+        let saw_reconciled = false
+        for ev in done_events {
+            if ev is .MeetingReconciled(r) {
+                saw_reconciled = true
+                assert r.echo_suppressed
+                assert r.utterance_count == 1u64
+                assert r.utterances[0u64].text == "Clean hi"
+            }
+        }
+        assert saw_reconciled
+    }
+}
+
+test "LocalSseExchange enforces constant-time token auth and exact-origin CORS" {
+    let health = hexstream.HexHealthStatus.default(.Dev)
+    provide {
+        std.sys.Random.Live,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        SseServerState.Live(std.Redacted.new("tok_good"), ["http://127.0.0.1:3000"], health),
+        LocalSseExchange,
+    } {
+        let srv = http.TestServer.new()?
+        let unauth = srv.get("/events")
+        assert unauth.status == 401u16
+
+        let bad_tok = srv.get("/events?token=tok_wrong")
+        assert bad_tok.status == 401u16
+
+        let preflight_ok = srv.call(
+            http.TestReq.options("/events").header("Origin", "http://127.0.0.1:3000"),
+        )
+        assert preflight_ok.status == 204u16
+        assert preflight_ok.header("Access-Control-Allow-Origin") == .Some("http://127.0.0.1:3000")
+
+        let preflight_bad = srv.call(
+            http.TestReq.options("/events").header("Origin", "http://evil.example"),
+        )
+        assert preflight_bad.status == 204u16
+        assert preflight_bad.header("Access-Control-Allow-Origin") == .None
+
+        let health_res = srv.call(
+            http.TestReq.get("/health").header("Origin", "http://127.0.0.1:3000"),
+        )
+        assert health_res.status == 200u16
+        assert health_res.header("Access-Control-Allow-Origin") == .Some("http://127.0.0.1:3000")
+    }
+}

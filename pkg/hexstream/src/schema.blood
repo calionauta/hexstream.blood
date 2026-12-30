@@ -1,0 +1,364 @@
+namespace hexstream
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_SSE_PORT: u16 = 7742u16
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 5_000u64
+pub const DEFAULT_OUTBOX_CAPACITY: u64 = 512u64
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 262_144u64
+pub const DEFAULT_COMMAND_DEDUPE_CAPACITY: u64 = 256u64
+pub const LOCAL_API_VERSION: u32 = 6u32
+
+/// Error returned when decoding Blood Hex files, wire payloads, or local configuration.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub message: str,
+}
+
+pub fn ParseError.new(message: str) -> ParseError {
+    ParseError { message: message.clone() }
+}
+
+/// Audio track source reported by Blood Hex.
+@derive(Eq, Show, Copy)
+pub enum Source {
+    Microphone,
+    System,
+}
+
+pub fn Source.as_str(s: Source) -> str {
+    match s {
+        .Microphone => "microphone",
+        .System => "system",
+    }
+}
+
+pub fn Source.from_str(raw: str) -> Option<Source> {
+    match raw {
+        "microphone" => .Some(.Microphone),
+        "system" => .Some(.System),
+        _ => .None,
+    }
+}
+
+/// Normalized speaker role on the shared wire contract.
+@derive(Eq, Show, Copy)
+pub enum Role {
+    Local,
+    Remote,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .Local => "local",
+        .Remote => "remote",
+    }
+}
+
+pub fn Source.role(s: Source) -> Role {
+    match s {
+        .Microphone => .Local,
+        .System => .Remote,
+    }
+}
+
+/// Desired or reported capture mode for the bridge.
+@derive(Eq, Show, Copy)
+pub enum CaptureMode {
+    Active,
+    Standby,
+    Paused,
+}
+
+pub fn CaptureMode.as_str(m: CaptureMode) -> str {
+    match m {
+        .Active => "active",
+        .Standby => "standby",
+        .Paused => "paused",
+    }
+}
+
+pub fn CaptureMode.from_str(raw: str) -> Option<CaptureMode> {
+    match raw {
+        "active" => .Some(.Active),
+        "standby" => .Some(.Standby),
+        "paused" => .Some(.Paused),
+        _ => .None,
+    }
+}
+
+/// Blood Hex installation channel.
+@derive(Eq, Show, Copy)
+pub enum HexChannel {
+    Dev,
+    Release,
+    Hex3,
+    Unknown,
+}
+
+pub fn HexChannel.as_str(c: HexChannel) -> str {
+    match c {
+        .Dev => "dev",
+        .Release => "release",
+        .Hex3 => "hex3",
+        .Unknown => "unknown",
+    }
+}
+
+/// HTTP authentication header style for outbound bridge requests.
+@derive(Eq, Show, Copy)
+pub enum AuthHeaderKind {
+    Bearer,
+    XHexstreamToken,
+}
+
+pub fn AuthHeaderKind.header_name(k: AuthHeaderKind) -> str {
+    match k {
+        .Bearer => "Authorization",
+        .XHexstreamToken => "X-Hexstream-Token",
+    }
+}
+
+pub fn AuthHeaderKind.as_str(k: AuthHeaderKind) -> str {
+    match k {
+        .Bearer => "bearer",
+        .XHexstreamToken => "x-hexstream-token",
+    }
+}
+
+pub fn AuthHeaderKind.from_str(raw: str) -> Option<AuthHeaderKind> {
+    match raw.lower() {
+        "bearer" | "authorization" => .Some(.Bearer),
+        "x-hexstream-token" | "header" => .Some(.XHexstreamToken),
+        _ => .None,
+    }
+}
+
+/// One raw transcript line from Blood Hex `transcript.rolling.ndjson` or `transcript.ndjson`.
+/// `start_ms` and `end_ms` are meeting-relative offsets in milliseconds, NOT Unix epoch timestamps.
+@derive(Eq, Show)
+pub struct RawChunk {
+    pub source: Source,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: str,
+    pub speaker: Option<str>,
+}
+
+/// Parsed Blood Hex `manifest.json` metadata.
+@derive(Eq, Show)
+pub struct MeetingManifest {
+    pub id: str,
+    pub status: str,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+    pub echo_suppressed: bool,
+}
+
+pub fn MeetingManifest.is_complete(m: MeetingManifest) -> bool {
+    m.status == "complete"
+}
+
+/// Normalized utterance emitted on push HTTP and localhost SSE.
+/// `start_ms`/`end_ms` remain meeting-relative offsets; `emitted_at_ms` is wall-clock Unix epoch ms.
+@derive(Eq, Show)
+pub struct Utterance {
+    pub event_id: str,
+    pub session_id: str,
+    pub meeting_id: str,
+    pub source_epoch: u64,
+    pub role: Role,
+    pub speaker: Option<str>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub emitted_at_ms: i64,
+    pub text: str,
+    pub is_final: bool,
+    pub seq: u64,
+}
+
+/// Post-meeting reconciled payload emitted after Blood Hex echo suppression completes.
+@derive(Eq, Show)
+pub struct ReconciledPayload {
+    pub meeting_id: str,
+    pub session_id: str,
+    pub echo_suppressed: bool,
+    pub utterance_count: u64,
+    pub utterances: Vec<Utterance>,
+}
+
+/// Parsed `local-api.json` v6 discovery file written by Blood Hex with mode 0600.
+pub struct LocalApiInfo {
+    pub version: u32,
+    pub port: u16,
+    pub pid: u64,
+    pub token: std.Redacted<str>,
+}
+
+/// Health snapshot sent on `/api/bridge/heartbeat` and localhost SSE `health` events.
+@derive(Eq, Show)
+pub struct HexHealthStatus {
+    pub hex_running: bool,
+    pub hex_channel: HexChannel,
+    pub hex_version: str,
+    pub model_loaded: bool,
+    pub model_name: str,
+    pub audio_tracks: str,
+    pub active_meeting_id: str,
+    pub capture_mode: CaptureMode,
+    pub last_error: str,
+    pub last_command_id: str,
+}
+
+pub fn HexHealthStatus.default(channel: HexChannel) -> HexHealthStatus {
+    HexHealthStatus {
+        hex_running: false,
+        hex_channel: channel,
+        hex_version: "",
+        model_loaded: false,
+        model_name: "",
+        audio_tracks: "",
+        active_meeting_id: "",
+        capture_mode: .Standby,
+        last_error: "",
+        last_command_id: "",
+    }
+}
+
+/// Partial health fields decoded from Blood Hex `/health` and `/capabilities`.
+@derive(Eq, Show)
+pub struct HexHealthPatch {
+    pub version: Option<str>,
+    pub model_loaded: Option<bool>,
+    pub model_name: Option<str>,
+    pub audio_tracks: Option<str>,
+}
+
+/// Active meeting snapshot decoded from Blood Hex `/control` (`meetings.status`).
+@derive(Eq, Show)
+pub struct MeetingsSnapshot {
+    pub active: bool,
+    pub meeting_id: str,
+}
+
+/// Command type received over SSE `GET /api/bridge/commands` or piggybacked on heartbeat responses.
+@derive(Eq, Show, Copy)
+pub enum BridgeCommandKind {
+    Ready,
+    SessionBound,
+    CaptureStart,
+    CaptureStandby,
+    CapturePause,
+    CaptureStop,
+    Unknown,
+}
+
+pub fn BridgeCommandKind.from_str(raw: str) -> BridgeCommandKind {
+    match raw {
+        "bridge.ready" => .Ready,
+        "session.bound" => .SessionBound,
+        "capture.start" => .CaptureStart,
+        "capture.standby" => .CaptureStandby,
+        "capture.pause" => .CapturePause,
+        "capture.stop" => .CaptureStop,
+        _ => .Unknown,
+    }
+}
+
+/// Control command issued by the remote server.
+@derive(Eq, Show)
+pub struct BridgeCommand {
+    pub command_id: str,
+    pub kind: BridgeCommandKind,
+    pub raw_type: str,
+    pub session_id: Option<str>,
+    pub policy: Option<str>,
+    pub active_source: Option<str>,
+    pub source_epoch: Option<u64>,
+    pub capture_mode: Option<CaptureMode>,
+}
+
+/// Response returned by `POST /api/bridge/pair`.
+pub struct PairResponse {
+    pub ok: bool,
+    pub device_id: str,
+    pub token: std.Redacted<str>,
+    pub label: str,
+    pub policy: str,
+    pub heartbeat_interval_ms: u64,
+}
+
+/// Response returned by `POST /api/bridge/heartbeat`.
+@derive(Eq, Show)
+pub struct HeartbeatResponse {
+    pub ok: bool,
+    pub bound_session_id: str,
+    pub policy: str,
+    pub active_source: str,
+    pub source_epoch: u64,
+    pub capture_mode: CaptureMode,
+    pub commands: Vec<BridgeCommand>,
+}
+
+/// Response returned by `POST /api/bridge/utterances`.
+@derive(Eq, Show)
+pub struct UtteranceAck {
+    pub ok: bool,
+    pub accepted: bool,
+    pub deduplicated: bool,
+    pub reason: str,
+    pub seq: u64,
+    pub source_epoch: u64,
+}
+
+/// Response returned by `POST /api/bridge/reconciled`.
+@derive(Eq, Show, Copy)
+pub struct ReconciledAck {
+    pub ok: bool,
+    pub recorded: bool,
+}
+
+/// Bounded ring deduplicator ensuring commands delivered on both SSE and heartbeat execute once.
+pub struct CommandDeduper {
+    capacity: u64,
+    next_slot: u64,
+    seen: Vec<str>,
+}
+
+pub fn CommandDeduper.new(capacity: u64 = DEFAULT_COMMAND_DEDUPE_CAPACITY) -> CommandDeduper {
+    let cap = if capacity == 0u64 { DEFAULT_COMMAND_DEDUPE_CAPACITY } else { capacity }
+    CommandDeduper { capacity: cap, next_slot: 0u64, seen: [] }
+}
+
+pub fn CommandDeduper.contains(d: CommandDeduper, command_id: str) -> bool {
+    if command_id.len() == 0u64 {
+        return false
+    }
+    for existing in d.seen {
+        if existing == command_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Records `command_id` and returns `true` when it has not been seen yet.
+/// Empty IDs are never suppressed.
+pub fn CommandDeduper.record_if_new(mut d: CommandDeduper, command_id: str) -> bool {
+    if command_id.len() == 0u64 {
+        return true
+    }
+    if d.contains(command_id) {
+        return false
+    }
+    if d.seen.len() < d.capacity {
+        d.seen.push(command_id.clone())
+    } else {
+        d.seen[d.next_slot] = command_id.clone()
+        d.next_slot = (d.next_slot + 1u64) % d.capacity
+    }
+    true
+}
+
+pub fn format_event_id(meeting_id: str, source: Source, start_ms: u64, seq: u64) -> str {
+    "${meeting_id}:${source.as_str()}:${start_ms}:${seq}"
+}

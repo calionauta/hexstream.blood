@@ -1,0 +1,380 @@
+namespace hexstream.runtime
+
+pub const TAIL_READ_CHUNK_BYTES: u64 = 65_536u64
+pub const MAX_RECONCILED_FILE_BYTES: u64 = 16_777_216u64
+pub const MAX_MANIFEST_BYTES: u64 = 65_536u64
+pub const ROLLING_FILENAME: str = "transcript.rolling.ndjson"
+pub const RECONCILED_FILENAME: str = "transcript.ndjson"
+pub const MANIFEST_FILENAME: str = "manifest.json"
+
+priv struct MeetingDecoder {
+    meeting_id: str,
+    decoder: hexstream.LineDecoder,
+}
+
+/// Recursive `pkg/watch`-backed read-only tailer for a Blood Hex `meetings/` directory.
+/// Never opens any file in Blood Hex's data directory for writing.
+pub struct HexTailer {
+    pub meetings_dir: str,
+    pub state_path: str,
+    pub state: hexstream.CursorState,
+    decoders: Vec<MeetingDecoder>,
+    watcher: Option<watch.Watch>,
+    dirty: bool,
+}
+
+pub fn HexTailer.new(
+    meetings_dir: str,
+    state_path: str,
+) -> HexTailer needs { std.sys.Fs } {
+    let state = load_cursor_state(state_path)
+    HexTailer {
+        meetings_dir: meetings_dir.clone(),
+        state_path: state_path.clone(),
+        state,
+        decoders: [],
+        watcher: .None,
+        dirty: false,
+    }
+}
+
+/// Attaches the recursive OS watcher (`inotify`/`FSEvents`/`ReadDirectoryChangesW`) if `meetings_dir` exists.
+pub fn HexTailer.attach(mut t: HexTailer) -> bool needs { std.sys.Fs } {
+    if t.watcher is .Some(_) {
+        return true
+    }
+    if !dir_exists(t.meetings_dir) {
+        return false
+    }
+    let cfg = watch.Config { ignore: [], coalesce_ms: 50u64, gitignore: false }
+    let .Ok(w) = try watch.Watch.open(move cfg) else {
+        return false
+    }
+    if w.attach(t.meetings_dir) is .None {
+        w.close()
+        return false
+    }
+    let prev = std.mem.replace(mut t.watcher, .Some(move w))
+    if move prev is .Some(prev_w) {
+        prev_w.close()
+    }
+    true
+}
+
+/// Closes the underlying OS watcher and flushes any dirty cursor state atomically.
+pub fn HexTailer.close(move t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
+    if t.dirty {
+        match try save_cursor_state(t.state_path, t.state) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+    }
+    if move t.watcher is .Some(w) {
+        w.close()
+    }
+}
+
+/// Flushes dirty cursor state to `state_path` (always outside Blood Hex's data dir).
+pub fn HexTailer.flush_state(mut t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
+    if !t.dirty {
+        return
+    }
+    if (try save_cursor_state(t.state_path, t.state)) is .Ok(()) {
+        t.dirty = false
+    }
+}
+
+priv fn get_decoder_index(mut t: HexTailer, meeting_id: str) -> u64 {
+    for i in 0u64..t.decoders.len() {
+        if t.decoders[i].meeting_id == meeting_id {
+            return i
+        }
+    }
+    let idx = t.decoders.len()
+    t.decoders.push(MeetingDecoder {
+        meeting_id: meeting_id.clone(),
+        decoder: hexstream.LineDecoder.new(),
+    })
+    idx
+}
+
+priv fn extract_meeting_id(meetings_dir: str, path: str) -> Option<(str, str)> {
+    let root = hexstream.trim_end_byte(meetings_dir, '/')
+    if !path.starts_with(root) {
+        return .None
+    }
+    let root_bytes = std.bytes.of_str(root)
+    let path_bytes = std.bytes.of_str(path)
+    let p = path_bytes.view_of()
+    let root_len = root_bytes.len()
+    if p.len() <= root_len + 1u64 || p[root_len] != '/' {
+        return .None
+    }
+    let rel = p[(root_len + 1u64)..p.len()]
+    let slash = std.bytes.find_byte(rel, 0u64, rel.len(), '/')
+    if slash == 0u64 || slash >= rel.len() {
+        return .None
+    }
+    let file_slice = rel[(slash + 1u64)..rel.len()]
+    if std.bytes.find_byte(file_slice, 0u64, file_slice.len(), '/') < file_slice.len() {
+        return .None
+    }
+    let mid_opt: Option<str> = try std.text.from_utf8_slice(rel[0u64..slash])
+    let fname_opt: Option<str> = try std.text.from_utf8_slice(file_slice)
+    let .Some(meeting_id) = mid_opt else { return .None }
+    let .Some(filename) = fname_opt else { return .None }
+    .Some((meeting_id, filename))
+}
+
+priv fn feed_rolling_bytes(
+    mut t: HexTailer,
+    dec_idx: u64,
+    cur_idx: u64,
+    data: [u8],
+    start_off: u64,
+    mut lines: Vec<str>,
+) -> u64 {
+    match try t.decoders[dec_idx].decoder.feed(data, mut lines) {
+        .Ok(()) => (),
+        .Err(_) => t.decoders[dec_idx].decoder.reset(),
+    }
+    let next_off = start_off + data.len()
+    let pending = t.decoders[dec_idx].decoder.pending_len()
+    t.state.meetings[cur_idx].offset = if next_off >= pending { next_off - pending } else { 0u64 }
+    t.dirty = true
+    next_off
+}
+
+priv fn read_rolling_tail(
+    mut t: HexTailer,
+    rolling_path: str,
+    dec_idx: u64,
+    cur_idx: u64,
+    start_off: u64,
+    mut lines: Vec<str>,
+) needs { std.sys.Fs } {
+    loop (off: u64 = start_off) {
+        let rr = match try read_range_readonly(rolling_path, off, TAIL_READ_CHUNK_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        if rr.data.len() == 0u64 {
+            break
+        }
+        let adv = feed_rolling_bytes(mut t, dec_idx, cur_idx, rr.data, off, mut lines)
+        if adv >= rr.file_len {
+            break
+        }
+        continue(adv)
+    }
+}
+
+priv fn ingest_rolling_file(
+    mut t: HexTailer,
+    meeting_id: str,
+    rolling_path: str,
+    session_id: str,
+    source_epoch: u64,
+    mut out: Vec<hexstream.SinkEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if !file_exists(rolling_path) {
+        return
+    }
+    let dec_idx = get_decoder_index(mut t, meeting_id)
+    let cur_idx = t.state.get_or_insert_index(meeting_id, hexstream.FileIdentity.zero())
+    let read_offset = t.state.meetings[cur_idx].offset
+    let .Ok(first) = try read_range_readonly(rolling_path, read_offset, TAIL_READ_CHUNK_BYTES) else {
+        return
+    }
+    let prev = t.state.meetings[cur_idx].clone()
+    let is_fresh = prev.dev == 0u64 && prev.inode == 0u64 && prev.inode_hi == 0u64
+    let reset = !is_fresh && hexstream.needs_cursor_reset(prev, first.id, first.file_len)
+    if reset {
+        t.state.meetings[cur_idx].offset = 0u64
+        t.decoders[dec_idx].decoder.reset()
+        t.dirty = true
+    }
+    t.state.meetings[cur_idx].dev = first.id.dev
+    t.state.meetings[cur_idx].inode = first.id.inode
+    t.state.meetings[cur_idx].inode_hi = first.id.inode_hi
+
+    if !t.state.meetings[cur_idx].started_emitted {
+        t.state.meetings[cur_idx].started_emitted = true
+        t.dirty = true
+        out.push(.MeetingStarted {
+            meeting_id: meeting_id.clone(),
+            session_id: session_id.clone(),
+            at_ms: now_epoch_ms(),
+        })
+    }
+
+    let lines: Vec<str> = []
+    if reset {
+        read_rolling_tail(mut t, rolling_path, dec_idx, cur_idx, 0u64, mut lines)
+    } else if first.data.len() > 0u64 {
+        let next_off = feed_rolling_bytes(mut t, dec_idx, cur_idx, first.data, read_offset, mut lines)
+        if next_off < first.file_len {
+            read_rolling_tail(mut t, rolling_path, dec_idx, cur_idx, next_off, mut lines)
+        }
+    }
+
+    let emitted_at_ms = now_epoch_ms()
+    for line in lines {
+        let .Ok(chunk) = try hexstream.parse_raw_chunk(line) else {
+            continue
+        }
+        let seq = t.state.meetings[cur_idx].next_seq
+        t.state.meetings[cur_idx].next_seq = seq + 1u64
+        t.dirty = true
+        out.push(.Utterance(hexstream.build_utterance(
+            meeting_id,
+            session_id,
+            source_epoch,
+            seq,
+            chunk,
+            emitted_at_ms,
+        )))
+    }
+}
+
+priv fn ingest_completed_meeting(
+    mut t: HexTailer,
+    meeting_id: str,
+    meeting_dir: str,
+    session_id: str,
+    source_epoch: u64,
+    mut out: Vec<hexstream.SinkEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let manifest_path = join_path(meeting_dir, MANIFEST_FILENAME)
+    let manifest_opt: Option<str> = try read_text_readonly(manifest_path, MAX_MANIFEST_BYTES)
+    let .Some(manifest_text) = manifest_opt else {
+        return
+    }
+    let .Ok(manifest) = try hexstream.parse_manifest(manifest_text, meeting_id) else {
+        return
+    }
+    if !manifest.is_complete() {
+        return
+    }
+    let cur_idx = t.state.get_or_insert_index(meeting_id, hexstream.FileIdentity.zero())
+    if t.state.meetings[cur_idx].reconciled_sent {
+        return
+    }
+    let reconciled_path = join_path(meeting_dir, RECONCILED_FILENAME)
+    let chunks: Vec<hexstream.RawChunk> = if file_exists(reconciled_path) {
+        let ndjson_opt: Option<str> = try read_text_readonly(reconciled_path, MAX_RECONCILED_FILE_BYTES)
+        match ndjson_opt {
+            .Some(ndjson) => match try hexstream.parse_reconciled_chunks(ndjson) {
+                .Ok(parsed) => parsed,
+                .Err(_) => [],
+            },
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let at_ms = now_epoch_ms()
+    if !t.state.meetings[cur_idx].ended_emitted {
+        t.state.meetings[cur_idx].ended_emitted = true
+        out.push(.MeetingEnded {
+            meeting_id: meeting_id.clone(),
+            session_id: session_id.clone(),
+            at_ms,
+        })
+    }
+    out.push(.MeetingReconciled(hexstream.build_reconciled_payload(
+        meeting_id,
+        session_id,
+        source_epoch,
+        manifest.echo_suppressed,
+        chunks,
+        at_ms,
+    )))
+    t.state.meetings[cur_idx].reconciled_sent = true
+    t.dirty = true
+}
+
+/// Processes a single file path inside `meetings_dir` (strictly read-only).
+pub fn HexTailer.process_path(
+    mut t: HexTailer,
+    path: str,
+    session_id: str,
+    source_epoch: u64,
+    mut out: Vec<hexstream.SinkEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((meeting_id, filename)) = extract_meeting_id(t.meetings_dir, path) else {
+        return
+    }
+    let meeting_dir = join_path(t.meetings_dir, meeting_id)
+    if filename == ROLLING_FILENAME {
+        ingest_rolling_file(mut t, meeting_id, path, session_id, source_epoch, mut out)
+    } else if filename == MANIFEST_FILENAME || filename == RECONCILED_FILENAME {
+        ingest_completed_meeting(mut t, meeting_id, meeting_dir, session_id, source_epoch, mut out)
+    }
+}
+
+/// Scans every subdirectory in `meetings_dir` for catch-up on startup or watch overflow.
+pub fn HexTailer.scan_all(
+    mut t: HexTailer,
+    session_id: str,
+    source_epoch: u64,
+    mut out: Vec<hexstream.SinkEvent>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(entries) = try std.sys.Fs.list(t.meetings_dir) else {
+        return
+    }
+    for entry in entries {
+        if entry.kind != .Dir {
+            continue
+        }
+        let meeting_dir = join_path(t.meetings_dir, entry.name)
+        let rolling = join_path(meeting_dir, ROLLING_FILENAME)
+        ingest_rolling_file(mut t, entry.name, rolling, session_id, source_epoch, mut out)
+        ingest_completed_meeting(mut t, entry.name, meeting_dir, session_id, source_epoch, mut out)
+    }
+    t.flush_state()
+}
+
+/// Waits up to `wait_ms` for OS filesystem notifications from `pkg/watch` (zero busy polling).
+pub fn HexTailer.poll_batch(
+    mut t: HexTailer,
+    wait_ms: u64,
+    session_id: str,
+    source_epoch: u64,
+    mut out: Vec<hexstream.SinkEvent>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if t.watcher is .None {
+        if !t.attach() {
+            return
+        }
+        t.scan_all(session_id, source_epoch, mut out)
+    }
+    let events: Vec<watch.Event> = []
+    let ovfs: Vec<watch.Overflow> = []
+    let need_rescan = false
+    let taken = std.mem.replace(mut t.watcher, .None)
+    if move taken is .Some(w) {
+        if (try w.next_batch(mut events, wait_ms)) is .Err(_) {
+            need_rescan = true
+        }
+        let ovf_count = w.take_overflow(mut ovfs)
+        if ovf_count > 0u64 {
+            let _ = w.rescan()
+            need_rescan = true
+        }
+        let old = std.mem.replace(mut t.watcher, .Some(move w))
+        if move old is .Some(prev_w) {
+            prev_w.close()
+        }
+    }
+    if need_rescan {
+        t.scan_all(session_id, source_epoch, mut out)
+        return
+    }
+    for ev in events {
+        if ev.kind != .Delete {
+            t.process_path(ev.path, session_id, source_epoch, mut out)
+        }
+    }
+    t.flush_state()
+}

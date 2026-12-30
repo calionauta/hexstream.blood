@@ -1,0 +1,232 @@
+namespace hexstream
+
+/// Pairing request payload sent to `POST /api/bridge/pair`.
+@derive(Eq, Show)
+pub struct PairRequest {
+    pub code: str,
+    pub label: str,
+    pub bridge_version: str,
+    pub platform: str,
+}
+
+priv fn push_opt_str(mut ob: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    match value {
+        .Some(s) => ob.push(key, .Str { value: s.clone() }),
+        .None => ob.push(key, .Null),
+    }
+}
+
+priv fn push_utterance_fields(mut ob: std.json.ObjectBuilder, u: Utterance) {
+    ob.push("eventId", .Str { value: u.event_id.clone() })
+    ob.push("sessionId", .Str { value: u.session_id.clone() })
+    ob.push("meetingId", .Str { value: u.meeting_id.clone() })
+    ob.push("sourceEpoch", std.json.Value.from_u64(u.source_epoch))
+    ob.push("role", .Str { value: u.role.as_str() })
+    push_opt_str(mut ob, "speaker", u.speaker)
+    ob.push("startMs", std.json.Value.from_u64(u.start_ms))
+    ob.push("endMs", std.json.Value.from_u64(u.end_ms))
+    ob.push("emittedAtMs", std.json.Value.from_i64(u.emitted_at_ms))
+    ob.push("text", .Str { value: u.text.clone() })
+    ob.push("isFinal", .Bool { value: u.is_final })
+    ob.push("seq", std.json.Value.from_u64(u.seq))
+}
+
+priv fn utterance_to_json_value(u: Utterance) -> std.json.Value {
+    let ob = std.json.object()
+    push_utterance_fields(mut ob, u)
+    ob.finish()
+}
+
+priv fn push_health_fields(mut ob: std.json.ObjectBuilder, bridge_version: str, status: HexHealthStatus) {
+    ob.push("bridgeVersion", .Str { value: bridge_version.clone() })
+    ob.push("hexRunning", .Bool { value: status.hex_running })
+    ob.push("hexChannel", .Str { value: status.hex_channel.as_str() })
+    ob.push("hexVersion", .Str { value: status.hex_version.clone() })
+    ob.push("modelLoaded", .Bool { value: status.model_loaded })
+    ob.push("modelName", .Str { value: status.model_name.clone() })
+    ob.push("audioTracks", .Str { value: status.audio_tracks.clone() })
+    ob.push("activeMeetingId", .Str { value: status.active_meeting_id.clone() })
+    ob.push("captureMode", .Str { value: status.capture_mode.as_str() })
+    ob.push("lastError", .Str { value: status.last_error.clone() })
+}
+
+priv fn push_reconciled_fields(mut ob: std.json.ObjectBuilder, r: ReconciledPayload) {
+    let items: buf<std.json.Value> = std.buf.new()
+    for u in r.utterances {
+        items.push(utterance_to_json_value(u))
+    }
+    ob.push("meetingId", .Str { value: r.meeting_id.clone() })
+    ob.push("sessionId", .Str { value: r.session_id.clone() })
+    ob.push("echoSuppressed", .Bool { value: r.echo_suppressed })
+    ob.push("utteranceCount", std.json.Value.from_u64(r.utterance_count))
+    ob.push("utterances", .List { items })
+}
+
+/// Trims trailing occurrences of ASCII byte `cut` without allocating when unchanged.
+pub fn trim_end_byte(s: str, cut: u8) -> str {
+    let end = std.text.rskip_bytes(s, s.len(), |b: u8| b == cut)
+    if end == s.len() {
+        return s.clone()
+    }
+    let raw = std.bytes.of_str(s)
+    match try std.text.from_utf8_slice(raw.view_of()[0u64..end]) {
+        .Ok(trimmed) => trimmed,
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Encodes `POST /api/bridge/pair` request JSON.
+pub fn encode_pair_request(req: PairRequest) -> str {
+    let ob = std.json.object()
+    ob.push("code", .Str { value: req.code.clone() })
+    ob.push("label", .Str { value: req.label.clone() })
+    ob.push("bridgeVersion", .Str { value: req.bridge_version.clone() })
+    ob.push("platform", .Str { value: req.platform.clone() })
+    ob.finish().encode()
+}
+
+/// Encodes `POST /api/bridge/heartbeat` request JSON.
+pub fn encode_heartbeat_request(bridge_version: str, status: HexHealthStatus) -> str {
+    let ob = std.json.object()
+    push_health_fields(mut ob, bridge_version, status)
+    ob.push("lastCommandId", .Str { value: status.last_command_id.clone() })
+    ob.finish().encode()
+}
+
+/// Encodes an `Utterance` for `POST /api/bridge/utterances` and localhost SSE `event: utterance`.
+pub fn encode_utterance(u: Utterance) -> str {
+    utterance_to_json_value(u).encode()
+}
+
+/// Encodes `POST /api/bridge/reconciled` and localhost SSE `event: meeting.reconciled`.
+pub fn encode_reconciled(r: ReconciledPayload) -> str {
+    let ob = std.json.object()
+    push_reconciled_fields(mut ob, r)
+    ob.finish().encode()
+}
+
+/// Encodes `meeting.started` or `meeting.ended` payloads for stdout NDJSON and localhost SSE.
+pub fn encode_meeting_event(event_type: str, meeting_id: str, session_id: str, at_ms: i64) -> str {
+    let ob = std.json.object()
+    ob.push("type", .Str { value: event_type.clone() })
+    ob.push("meetingId", .Str { value: meeting_id.clone() })
+    ob.push("sessionId", .Str { value: session_id.clone() })
+    ob.push("atMs", std.json.Value.from_i64(at_ms))
+    ob.finish().encode()
+}
+
+/// Encodes localhost SSE `health` event JSON.
+pub fn encode_health_event(bridge_version: str, status: HexHealthStatus) -> str {
+    let ob = std.json.object()
+    ob.push("ok", .Bool { value: true })
+    push_health_fields(mut ob, bridge_version, status)
+    ob.finish().encode()
+}
+
+/// Encodes a Blood Hex `POST /control` command body.
+pub fn encode_control_request(command: str) -> str {
+    let ob = std.json.object()
+    ob.push("command", .Str { value: command.clone() })
+    ob.finish().encode()
+}
+
+/// Formats one NDJSON line representing a `SinkEvent` for `hexstream watch`.
+pub fn encode_sink_event_ndjson(ev: SinkEvent, bridge_version: str) -> str {
+    match ev {
+        .Utterance(u) => {
+            let ob = std.json.object()
+            ob.push("type", .Str { value: "utterance" })
+            push_utterance_fields(mut ob, u)
+            "${ob.finish().encode()}\n"
+        },
+        .MeetingStarted { meeting_id, session_id, at_ms } =>
+            "${encode_meeting_event("meeting.started", meeting_id, session_id, at_ms)}\n",
+        .MeetingEnded { meeting_id, session_id, at_ms } =>
+            "${encode_meeting_event("meeting.ended", meeting_id, session_id, at_ms)}\n",
+        .MeetingReconciled(r) => {
+            let ob = std.json.object()
+            ob.push("type", .Str { value: "meeting.reconciled" })
+            push_reconciled_fields(mut ob, r)
+            "${ob.finish().encode()}\n"
+        },
+        .Health(h) => {
+            let ob = std.json.object()
+            ob.push("type", .Str { value: "health" })
+            ob.push("bridgeVersion", .Str { value: bridge_version.clone() })
+            ob.push("hexRunning", .Bool { value: h.hex_running })
+            ob.push("hexChannel", .Str { value: h.hex_channel.as_str() })
+            ob.push("captureMode", .Str { value: h.capture_mode.as_str() })
+            ob.push("activeMeetingId", .Str { value: h.active_meeting_id.clone() })
+            "${ob.finish().encode()}\n"
+        },
+    }
+}
+
+/// Returns `true` when `host` is a loopback address (`127.0.0.1`, `localhost`, `::1`, `[::1]`).
+pub fn is_loopback_host(host: str) -> bool {
+    let h = host.lower()
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Validates and normalizes the target server base URL (strips trailing slashes).
+/// Enforces `https://` for non-loopback hosts unless `allow_http` is `true`.
+pub fn validate_server_url(raw: str, allow_http: bool) -> str fails { ParseError } {
+    let trimmed = trim_end_byte(raw.trim(), '/')
+    if trimmed.len() == 0u64 {
+        fail ParseError.new("server URL must not be empty")
+    }
+    let parsed = match try std.url.parse(trimmed) {
+        .Ok(u) => u,
+        .Err(err) => fail ParseError.new("invalid server URL '$trimmed': $err"),
+    }
+    let scheme = parsed.scheme.lower()
+    if scheme != "https" && scheme != "http" {
+        fail ParseError.new("unsupported server URL scheme '$scheme' (expected https or http)")
+    }
+    if parsed.host.len() == 0u64 {
+        fail ParseError.new("server URL missing host")
+    }
+    if scheme == "http" && !is_loopback_host(parsed.host) && !allow_http {
+        fail ParseError.new("refusing cleartext http:// for non-loopback host '${parsed.host}' (pass --allow-http to override)")
+    }
+    trimmed
+}
+
+/// Formats the auth header value for the selected `AuthHeaderKind`.
+pub fn auth_header_value(kind: AuthHeaderKind, token: str) -> str {
+    match kind {
+        .Bearer => "Bearer $token",
+        .XHexstreamToken => token.clone(),
+    }
+}
+
+/// Returns the matched origin only on an exact match against `allowed_origins`.
+pub fn extract_origin_match(origin: Option<str>, allowed_origins: [str]) -> Option<str> {
+    let .Some(candidate) = origin else {
+        return .None
+    }
+    if candidate.len() == 0u64 {
+        return .None
+    }
+    for allowed in allowed_origins {
+        if allowed.len() > 0u64 && allowed != "*" && allowed == candidate {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `url` uses the cleartext `http://` scheme.
+pub fn is_cleartext_http_url(url: str) -> bool {
+    let s = url.trim_start()
+    if s.len() < 7u64 {
+        return false
+    }
+    (s.byte(0u64) | 0x20u8) == 'h'
+        && (s.byte(1u64) | 0x20u8) == 't'
+        && (s.byte(2u64) | 0x20u8) == 't'
+        && (s.byte(3u64) | 0x20u8) == 'p'
+        && s.byte(4u64) == ':'
+        && s.byte(5u64) == '/'
+        && s.byte(6u64) == '/'
+}

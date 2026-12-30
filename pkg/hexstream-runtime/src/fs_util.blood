@@ -1,0 +1,170 @@
+namespace hexstream.runtime
+
+/// Returns the current wall-clock time in Unix epoch milliseconds.
+pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// Joins two path segments without introducing duplicate separators.
+pub fn join_path(dir: str, leaf: str) -> str {
+    let trimmed = hexstream.trim_end_byte(dir, '/')
+    if trimmed.len() == 0u64 {
+        return "/$leaf"
+    }
+    "$trimmed/$leaf"
+}
+
+/// Returns the parent directory of `path`, if any.
+pub fn parent_dir(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0u64 {
+        return .None
+    }
+    let clean = hexstream.trim_end_byte(path, '/')
+    if clean.len() == 0u64 {
+        return .None
+    }
+    let raw = std.bytes.of_str(clean)
+    let view_b = raw.view_of()
+    loop (i: u64 = clean.len()) {
+        if i == 0u64 {
+            return .None
+        }
+        let idx = i - 1u64
+        if view_b[idx] == '/' {
+            if idx == 0u64 {
+                return .Some("/")
+            }
+            return try std.text.from_utf8_slice(view_b[0u64..idx])
+        }
+        continue(idx)
+    }
+}
+
+/// Opens a file strictly read-only and reads up to `max_bytes`.
+pub fn read_file_readonly(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+}
+
+/// Opens a file strictly read-only and reads its contents as UTF-8 text.
+pub fn read_text_readonly(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = read_file_readonly(path, max_bytes)?
+    raw.to_str()?
+}
+
+/// Snapshot of a read-only range read from a regular file.
+pub struct RangeRead {
+    pub id: hexstream.FileIdentity,
+    pub file_len: u64,
+    pub data: Vec<u8>,
+}
+
+/// Opens `path` strictly read-only, inspects inode/length via `stat_fd`, and reads up to `max_bytes`
+/// starting at `offset` (or offset 0 when `stat_len < offset`).
+pub fn read_range_readonly(
+    path: str,
+    offset: u64,
+    max_bytes: u64,
+) -> RangeRead needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let id = hexstream.FileIdentity { dev: st.dev, inode: st.inode, inode_hi: st.inode_hi }
+    if offset >= st.len || max_bytes == 0u64 {
+        return RangeRead { id, file_len: st.len, data: [] }
+    }
+    let avail = st.len - offset
+    let to_read = if avail < max_bytes { avail } else { max_bytes }
+    let scratch = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(fd, offset, to_read, mut scratch)?
+    let data: Vec<u8> = []
+    if got > 0u64 {
+        data.push_bytes(scratch.view_of()[0u64..got])
+    }
+    RangeRead { id, file_len: st.len, data }
+}
+
+/// Ensures `dir` exists, creating the leaf with mode `0o700` when possible.
+pub fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.exists(dir)) == .Ok(true) {
+        return
+    }
+    if parent_dir(dir) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700u32)) is .Err(err) {
+        if (try std.sys.Fs.exists(dir)) != .Ok(true) {
+            fail err
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` with mode `0o600` (owner read/write only).
+pub fn write_private_atomic(
+    path: str,
+    bytes: [u8],
+) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(parent) {
+        ensure_private_dir(parent)?
+    }
+    let nonce = match try std.sys.Random.bytes(8u64) {
+        .Ok(b) => std.enc.hex_str(b),
+        .Err(_) => "tmp",
+    }
+    let tmp_path = "${path}.tmp.${nonce}"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let dst_os = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .ReadWriteCreateNew, 0o600u32)?
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename_os(tmp_os, dst_os)?
+}
+
+/// Returns `true` when `path` exists and is a directory.
+pub fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Returns `true` when `path` exists and is a regular file.
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Reads an optional non-empty environment variable.
+pub fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    match try std.os.env(name) {
+        .Ok(val) => {
+            let trimmed = val.trim()
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Returns the current platform name (`linux`, `macos`, `windows`, or `unknown`).
+pub fn current_platform() -> str needs { std.sys.Env } {
+    if env_opt("APPDATA") is .Some(_) {
+        return "windows"
+    }
+    if env_opt("OSTYPE") is .Some(ostype) {
+        let lo = ostype.lower()
+        if lo.contains("darwin") { return "macos" }
+        if lo.contains("linux") { return "linux" }
+        if lo.contains("msys") || lo.contains("cygwin") { return "windows" }
+    }
+    "linux"
+}

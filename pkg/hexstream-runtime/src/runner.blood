@@ -1,0 +1,661 @@
+namespace hexstream.runtime
+
+/// Options for `hexstream watch`.
+pub struct WatchOptions {
+    pub data_dir: Option<str> = .None,
+    pub state_path: Option<str> = .None,
+    pub session_id: str = "",
+}
+
+/// Options for `hexstream serve`.
+pub struct ServeOptions {
+    pub data_dir: Option<str> = .None,
+    pub state_path: Option<str> = .None,
+    pub port: u16 = hexstream.DEFAULT_SSE_PORT,
+    pub token: Option<str> = .None,
+    pub allow_origins: Vec<str> = [],
+}
+
+/// Options for `hexstream push`.
+pub struct PushOptions {
+    pub config_path: Option<str> = .None,
+    pub state_path: Option<str> = .None,
+    pub data_dir: Option<str> = .None,
+    pub session_id: str = "",
+}
+
+/// Options for `hexstream run`.
+pub struct RunOptions {
+    pub config_path: Option<str> = .None,
+    pub state_path: Option<str> = .None,
+    pub data_dir: Option<str> = .None,
+    pub sse_port: Option<u16> = .None,
+    pub sse_token: Option<str> = .None,
+    pub allow_origins: Vec<str> = [],
+}
+
+priv struct BridgeRuntimeCtx {
+    cfg: BridgeConfig,
+    state_path: str,
+    data_dir: str,
+    meetings_dir: str,
+    channel: hexstream.HexChannel,
+    api: Option<hexstream.LocalApiInfo>,
+}
+
+priv fn should_stop(signals: view std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    match try std.sys.Signals.try_recv(signals) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn open_stop_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals, std.sys.Stdio } {
+    match try std.sys.Signals.open([.Int, .Term]) {
+        .Ok(s) => .Some(move s),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: failed opening signal watcher: $err")
+            .None
+        },
+    }
+}
+
+priv fn generate_ephemeral_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(24u64)?
+    "hxs_local_${std.enc.hex_str(raw)}"
+}
+
+priv fn load_config_result(path: str) -> Result<BridgeConfig, str> needs { std.sys.Fs } {
+    try {
+        .Ok(load_bridge_config(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("io error: $kind"),
+        std.Malformed { at } => .Err("invalid utf-8 at byte $at"),
+        hexstream.ParseError { message } => .Err(message),
+    }
+}
+
+priv fn load_bridge_runtime_ctx(
+    config_path: Option<str>,
+    state_path_override: Option<str>,
+    data_dir_override: Option<str>,
+    require_existing_hex: bool,
+) -> Option<BridgeRuntimeCtx> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = match try resolve_config_path(config_path) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            return .None
+        },
+    }
+    let cfg = match load_config_result(cfg_path) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: failed to load config $cfg_path: $err")
+            return .None
+        },
+    }
+    let data_dir_opt: Option<str> = match data_dir_override {
+        .Some(d) => .Some(d.clone()),
+        .None => cfg.data_dir.clone(),
+    }
+    let disc = discover_hex(data_dir_opt)
+    let (data_dir, meetings_dir, channel, api) = match disc {
+        .Some(d) => (d.data_dir, d.meetings_dir, d.channel, d.api),
+        .None => {
+            if require_existing_hex {
+                std.sys.Stdio.eprintln("error: Blood Hex data directory not found")
+                return .None
+            }
+            match data_dir_opt {
+                .Some(raw) => (raw.clone(), meetings_dir_for(raw), hexstream.HexChannel.Dev, Option<hexstream.LocalApiInfo>.None),
+                .None => {
+                    std.sys.Stdio.eprintln("error: Blood Hex data directory not found")
+                    return .None
+                },
+            }
+        },
+    }
+    let state_path = match try resolve_state_path(state_path_override) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            return .None
+        },
+    }
+    .Some(BridgeRuntimeCtx { cfg, state_path, data_dir, meetings_dir, channel, api })
+}
+
+/// Pairs with a remote server and writes `0o600` config JSON.
+pub fn run_pair(
+    raw_url: str,
+    code: str,
+    label: str,
+    config_override: Option<str>,
+    data_dir: Option<str>,
+    auth_header: hexstream.AuthHeaderKind,
+    allow_http: bool,
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let server_url = match try hexstream.validate_server_url(raw_url, allow_http) {
+        .Ok(u) => u,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            return 2u8
+        },
+    }
+    let cfg_path = match try resolve_config_path(config_override) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            return 1u8
+        },
+    }
+    let paired = match try pair_device(PairTarget {
+        server_url: server_url.clone(),
+        code: code.clone(),
+        label: label.clone(),
+        platform: current_platform(),
+    }) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            return 1u8
+        },
+    }
+    let cfg = BridgeConfig {
+        server_url: server_url.clone(),
+        device_id: paired.device_id.clone(),
+        token: paired.token,
+        label: if paired.label.len() > 0u64 { paired.label } else { label.clone() },
+        policy: paired.policy.clone(),
+        heartbeat_interval_ms: paired.heartbeat_interval_ms,
+        auth_header,
+        allow_http,
+        data_dir: data_dir.clone(),
+    }
+    if (try save_bridge_config(cfg_path, cfg)) is .Err(err) {
+        std.sys.Stdio.eprintln("error: failed to save config to $cfg_path: $err")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("Paired device ${cfg.device_id} with $server_url (policy: ${cfg.policy})\n") ?? ()
+    std.sys.Stdio.write_out("Config saved to $cfg_path (mode 0600)\n") ?? ()
+    0u8
+}
+
+/// Prints Blood Hex discovery, health, and pairing status as JSON to stdout.
+pub fn run_status(
+    config_override: Option<str>,
+    data_dir: Option<str>,
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let disc = discover_hex(data_dir)
+    let ob = std.json.object()
+    ob.push("version", .Str { value: hexstream.VERSION })
+    match disc {
+        .Some(d) => {
+            ob.push("hexFound", .Bool { value: true })
+            ob.push("hexChannel", .Str { value: d.channel.as_str() })
+            ob.push("dataDir", .Str { value: d.data_dir.clone() })
+            ob.push("meetingsDir", .Str { value: d.meetings_dir.clone() })
+            ob.push("localApiDiscovered", .Bool { value: d.api is .Some(_) })
+            let client = LocalApiClient.new(d.data_dir, d.channel, move d.api)
+            let health = client.probe_health_only(.Standby, "")
+            ob.push("hexRunning", .Bool { value: health.hex_running })
+            ob.push("hexVersion", .Str { value: health.hex_version })
+            ob.push("modelLoaded", .Bool { value: health.model_loaded })
+            ob.push("modelName", .Str { value: health.model_name })
+            ob.push("activeMeetingId", .Str { value: health.active_meeting_id })
+        },
+        .None => {
+            ob.push("hexFound", .Bool { value: false })
+            ob.push("hexRunning", .Bool { value: false })
+        },
+    }
+    if (try resolve_config_path(config_override)) is .Ok(cfg_path) {
+        let cfg_opt: Option<BridgeConfig> = try load_bridge_config(cfg_path)
+        if cfg_opt is .Some(cfg) {
+            ob.push("paired", .Bool { value: true })
+            ob.push("serverUrl", .Str { value: cfg.server_url })
+            ob.push("deviceId", .Str { value: cfg.device_id })
+            ob.push("policy", .Str { value: cfg.policy })
+        } else {
+            ob.push("paired", .Bool { value: false })
+        }
+    } else {
+        ob.push("paired", .Bool { value: false })
+    }
+    std.sys.Stdio.write_out("${ob.finish().encode()}\n") ?? ()
+    0u8
+}
+
+/// Watches Blood Hex meeting transcripts and emits NDJSON lines to stdout.
+pub fn run_watch(
+    opts: WatchOptions,
+) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let .Some(disc) = discover_hex(opts.data_dir) else {
+        std.sys.Stdio.eprintln("error: Blood Hex data directory not found (pass --data-dir or set HEX_DATA_DIR)")
+        return 1u8
+    }
+    let state_path = match try resolve_state_path(opts.state_path) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            return 1u8
+        },
+    }
+    let .Some(signals) = open_stop_signals() else { return 1u8 }
+    defer { signals.close() ?? () }
+    let tailer = HexTailer.new(disc.meetings_dir, state_path)
+    defer tailer.close()
+    let _ = tailer.attach()
+    let events: Vec<hexstream.SinkEvent> = []
+    tailer.scan_all(opts.session_id, 0u64, mut events)
+    for ev in events {
+        emit_stdout_event(ev)
+    }
+    loop {
+        if should_stop(signals) {
+            break
+        }
+        let batch: Vec<hexstream.SinkEvent> = []
+        tailer.poll_batch(500u64, opts.session_id, 0u64, mut batch)
+        for ev in batch {
+            emit_stdout_event(ev)
+        }
+    }
+    0u8
+}
+
+priv fn tailer_to_sse_loop(
+    meetings_dir: str,
+    state_path: str,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, http.SseHub } {
+    let tailer = HexTailer.new(meetings_dir, state_path)
+    defer tailer.close()
+    let _ = tailer.attach()
+    let initial: Vec<hexstream.SinkEvent> = []
+    tailer.scan_all("", 0u64, mut initial)
+    for ev in initial {
+        let _ = publish_sse_event(ev)
+    }
+    loop {
+        let done = std.sync.Shared.with(stop, |flag| flag.load(.Acquire))
+        if done {
+            break
+        }
+        let batch: Vec<hexstream.SinkEvent> = []
+        tailer.poll_batch(500u64, "", 0u64, mut batch)
+        for ev in batch {
+            let _ = publish_sse_event(ev)
+        }
+    }
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn resolve_sse_token(explicit: Option<str>) -> Result<str, str> needs { std.sys.Random } {
+    if explicit is .Some(t) && t.len() > 0u64 {
+        return .Ok(t.clone())
+    }
+    match try generate_ephemeral_token() {
+        .Ok(gen) => .Ok(gen),
+        .Err(err) => .Err("failed generating stream token: $err"),
+    }
+}
+
+/// Serves localhost SSE on `127.0.0.1:<port>` with exact-origin CORS and constant-time token auth.
+pub fn run_serve(
+    opts: ServeOptions,
+) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let disc = discover_hex(opts.data_dir)
+    let meetings_dir = match disc {
+        .Some(d) => d.meetings_dir,
+        .None => match opts.data_dir {
+            .Some(raw) => meetings_dir_for(raw),
+            .None => {
+                std.sys.Stdio.eprintln("error: Blood Hex data directory not found (pass --data-dir or set HEX_DATA_DIR)")
+                return 1u8
+            },
+        },
+    }
+    let state_path = match try resolve_state_path(opts.state_path) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            return 1u8
+        },
+    }
+    let raw_token = match resolve_sse_token(opts.token) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        },
+    }
+    let initial_health = match disc {
+        .Some(d) => hexstream.HexHealthStatus.default(d.channel),
+        .None => hexstream.HexHealthStatus.default(.Unknown),
+    }
+    let .Some(signals) = open_stop_signals() else { return 1u8 }
+    defer { signals.close() ?? () }
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    let run_res: Result<(), str> = try {
+        provide {
+            http.SseHub.Memory(http.SseHubConfig {}),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            http.Ticker.None,
+            SseServerState.Live(std.Redacted.new(raw_token.clone()), opts.allow_origins, initial_health),
+            LocalSseExchange,
+        } {
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                addr: http.LOOPBACK,
+                port: opts.port,
+                tick_ms: .Some(250u64),
+            })?
+            defer handle.release()
+            std.sys.Stdio.write_out("hexstream SSE listening on http://127.0.0.1:${opts.port}/events\n") ?? ()
+            if opts.token is .None {
+                std.sys.Stdio.write_out("Stream token: $raw_token\n") ?? ()
+            }
+            scope {
+                let worker = fork {
+                    tailer_to_sse_loop(meetings_dir, state_path, stop_flag.share())
+                }
+                let srv_res: Result<(), str> = try {
+                    server.run_on_signals(signals)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { kind, .. } => .Err("io error: $kind"),
+                    http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Err("route conflict"),
+                }
+                std.sync.Shared.with(stop_flag, |flag| flag.store(true, .Release))
+                worker.join_ok()
+                srv_res
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("io error: $kind"),
+    }
+    std.sync.Shared.release_atomic(move stop_flag)
+    if run_res is .Err(err) {
+        std.sys.Stdio.eprintln("error: SSE server failed: $err")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn push_events_into_outbox(
+    mut pusher: PushClient,
+    events: [hexstream.SinkEvent],
+) needs { http.Client, std.sys.Clock } {
+    for ev in events {
+        match ev {
+            .Utterance(u) => pusher.enqueue(.Utterance(u.clone())),
+            .MeetingReconciled(r) => pusher.enqueue(.Reconciled(r.clone())),
+            _ => (),
+        }
+    }
+    let _ = pusher.flush()
+}
+
+/// Pushes Blood Hex utterances and reconciled payloads using saved pairing credentials.
+pub fn run_push(
+    opts: PushOptions,
+) -> u8 needs { std.os.Libc, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let .Some(ctx) = load_bridge_runtime_ctx(opts.config_path, opts.state_path, opts.data_dir, true) else {
+        return 1u8
+    }
+    let .Some(signals) = open_stop_signals() else { return 1u8 }
+    defer { signals.close() ?? () }
+    let tailer = HexTailer.new(ctx.meetings_dir, ctx.state_path)
+    defer tailer.close()
+    let _ = tailer.attach()
+    let tok_copy = std.Redacted.new(std.Redacted.expose(ctx.cfg.token).to_owned())
+    let pusher = PushClient.new(ctx.cfg.server_url, move tok_copy, ctx.cfg.auth_header)
+    let initial: Vec<hexstream.SinkEvent> = []
+    tailer.scan_all(opts.session_id, 0u64, mut initial)
+    push_events_into_outbox(mut pusher, initial)
+    loop {
+        if should_stop(signals) {
+            break
+        }
+        let batch: Vec<hexstream.SinkEvent> = []
+        tailer.poll_batch(500u64, opts.session_id, 0u64, mut batch)
+        if batch.len() > 0u64 || !pusher.outbox.is_empty() {
+            push_events_into_outbox(mut pusher, batch)
+        }
+    }
+    0u8
+}
+
+priv fn bridge_sse_worker(
+    server_url: str,
+    auth_header: hexstream.AuthHeaderKind,
+    token: std.Redacted<str>,
+    allow_http: bool,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move sink: std.sync.Sink<hexstream.BridgeCommand>,
+) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random } {
+    let last_event_id: Option<str> = .None
+    let backoff_ms: u64 = 500u64
+    let stream_opts = SseStreamOptions {
+        use_direct_cleartext: hexstream.is_cleartext_http_url(server_url),
+        allow_private_ips: allow_http,
+    }
+    provide {
+        tls.Unaudited,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http, allow_private_ips: allow_http }),
+    } {
+        loop {
+            let done = std.sync.Shared.with(stop, |flag| flag.load(.Acquire))
+            if done {
+                break
+            }
+            let prev_id = last_event_id.clone()
+            let stream_ok: bool = try {
+                consume_command_stream_once(
+                    server_url,
+                    auth_header,
+                    token,
+                    prev_id,
+                    stream_opts,
+                    |cmd: hexstream.BridgeCommand| -> bool {
+                        if cmd.command_id.len() > 0u64 {
+                            last_event_id = .Some(cmd.command_id.clone())
+                        }
+                        let _ = sink.try_send(cmd.clone())
+                        !std.sync.Shared.with(stop, |flag| flag.load(.Acquire))
+                    },
+                )?
+                true
+            } catch {
+                http.ClientError.Request { .. } => false,
+                http.ClientError.Response { .. } => false,
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false,
+            }
+            if stream_ok {
+                backoff_ms = 500u64
+            }
+            let done_after = std.sync.Shared.with(stop, |flag| flag.load(.Acquire))
+            if done_after {
+                break
+            }
+            if (try std.tasks.sleep(std.time.Duration { ns: (backoff_ms * 1_000_000u64).to_i64() })) is .Err(_) {
+                break
+            }
+            backoff_ms = if backoff_ms < 10_000u64 { backoff_ms * 2u64 } else { 10_000u64 }
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn bridge_tailer_worker(
+    meetings_dir: str,
+    state_path: str,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move session_box: std.sync.Shared<std.sync.Mutex<(str, u64)>>,
+    move sink: std.sync.Sink<hexstream.SinkEvent>,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, http.SseHub } {
+    let tailer = HexTailer.new(meetings_dir, state_path)
+    defer tailer.close()
+    let _ = tailer.attach()
+    let (init_sid, init_epoch) = std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| (p.0.clone(), p.1))
+    let initial: Vec<hexstream.SinkEvent> = []
+    tailer.scan_all(init_sid, init_epoch, mut initial)
+    for ev in initial {
+        let _ = publish_sse_event(ev)
+        let _ = sink.try_send(ev.clone())
+    }
+    loop {
+        let done = std.sync.Shared.with(stop, |flag| flag.load(.Acquire))
+        if done {
+            break
+        }
+        let (sid, epoch) = std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| (p.0.clone(), p.1))
+        let batch: Vec<hexstream.SinkEvent> = []
+        tailer.poll_batch(250u64, sid, epoch, mut batch)
+        for ev in batch {
+            let _ = publish_sse_event(ev)
+            let _ = sink.try_send(ev.clone())
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_mutex(move session_box)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn drain_bridge_commands(
+    cmd_ch: view std.sync.Channel<hexstream.BridgeCommand>,
+    mut ctrl: BridgeController,
+    mut local_api: LocalApiClient,
+    session_box: view std.sync.Shared<std.sync.Mutex<(str, u64)>>,
+) needs { http.Client, std.sys.Fs } {
+    loop {
+        match cmd_ch.try_recv() {
+            .Ok(cmd) => {
+                let _ = ctrl.apply_command(cmd, mut local_api)
+                std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
+                    p.0 = ctrl.bound_session_id.clone()
+                    p.1 = ctrl.source_epoch
+                })
+            },
+            _ => break,
+        }
+    }
+}
+
+priv fn drain_bridge_events(
+    ev_ch: view std.sync.Channel<hexstream.SinkEvent>,
+    mut pusher: PushClient,
+) needs { http.Client, std.sys.Clock } {
+    let pending = false
+    loop {
+        match ev_ch.try_recv() {
+            .Ok(ev) => {
+                match ev {
+                    .Utterance(u) => {
+                        pusher.enqueue(.Utterance(u))
+                        pending = true
+                    },
+                    .MeetingReconciled(r) => {
+                        pusher.enqueue(.Reconciled(r))
+                        pending = true
+                    },
+                    _ => (),
+                }
+            },
+            _ => break,
+        }
+    }
+    if pending || !pusher.outbox.is_empty() {
+        let _ = pusher.flush()
+    }
+}
+
+/// Runs the full paired bridge: SSE command stream + 5s heartbeat + `pkg/watch` tailer + HTTP push.
+pub fn run_bridge(
+    opts: RunOptions,
+) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let .Some(ctx) = load_bridge_runtime_ctx(opts.config_path, opts.state_path, opts.data_dir, false) else {
+        return 1u8
+    }
+    let .Some(signals) = open_stop_signals() else { return 1u8 }
+    defer { signals.close() ?? () }
+
+    let BridgeRuntimeCtx { cfg, state_path, data_dir, meetings_dir, channel, api } = move ctx
+    let local_api = LocalApiClient.new(data_dir, channel, move api)
+    defer {
+        let _ = local_api.stop_meeting_if_started()
+    }
+    let ctrl = BridgeController.new()
+    let tok_copy = std.Redacted.new(std.Redacted.expose(cfg.token).to_owned())
+    let pusher = PushClient.new(cfg.server_url, move tok_copy, cfg.auth_header)
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    let session_box = std.sync.Shared.new_mutex(("", 0u64))
+    let cmd_ch = std.sync.Channel.new<hexstream.BridgeCommand>(128u64)
+    let ev_ch = std.sync.Channel.new<hexstream.SinkEvent>(512u64)
+
+    std.sys.Stdio.eprintln("hexstream running: device=${cfg.device_id} server=${cfg.server_url}")
+    provide {
+        http.SseHub.None,
+    } {
+        scope {
+            let sse_task = fork {
+                bridge_sse_worker(
+                    cfg.server_url,
+                    cfg.auth_header,
+                    cfg.token,
+                    cfg.allow_http || hexstream.is_cleartext_http_url(cfg.server_url),
+                    stop_flag.share(),
+                    cmd_ch.sink(),
+                )
+            }
+            let tail_task = fork {
+                bridge_tailer_worker(
+                    meetings_dir,
+                    state_path,
+                    stop_flag.share(),
+                    session_box.share(),
+                    ev_ch.sink(),
+                )
+            }
+            let last_hb_ms: i64 = 0
+            let hb_interval = cfg.heartbeat_interval_ms.to_i64()
+            loop {
+                if should_stop(signals) {
+                    break
+                }
+                drain_bridge_commands(cmd_ch, mut ctrl, mut local_api, session_box)
+                drain_bridge_events(ev_ch, mut pusher)
+                let now_ms = now_epoch_ms()
+                if now_ms - last_hb_ms >= hb_interval || last_hb_ms == 0 {
+                    let health = local_api.probe_health_only(ctrl.capture_mode, ctrl.last_command_id)
+                    if health.hex_running && health.model_name.len() == 0u64 {
+                        local_api.fetch_capabilities(mut health)
+                    }
+                    if pusher.send_heartbeat(health) is .Ok(hb_resp) {
+                        ctrl.apply_heartbeat_response(hb_resp, mut local_api)
+                        std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
+                            p.0 = ctrl.bound_session_id.clone()
+                            p.1 = ctrl.source_epoch
+                        })
+                    }
+                    last_hb_ms = now_ms
+                }
+                if (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) {
+                    break
+                }
+            }
+            std.sync.Shared.with(stop_flag, |flag| flag.store(true, .Release))
+            tail_task.join_ok()
+            sse_task.join_ok()
+        }
+    }
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.release(move ev_ch)
+    std.sync.Shared.release_mutex(move session_box)
+    std.sync.Shared.release_atomic(move stop_flag)
+    0u8
+}

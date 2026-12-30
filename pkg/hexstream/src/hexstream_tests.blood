@@ -1,0 +1,157 @@
+namespace hexstream
+
+test "parse_raw_chunk parses system and microphone chunks and rejects malformed input" {
+    let sys = parse_raw_chunk(r#"{"source":"system","start_ms":12400,"end_ms":18920,"text":"Hello world","speaker":"s1"}"#)?
+    assert sys.source == .System
+    assert sys.source.role() == .Remote
+    assert sys.start_ms == 12400u64
+    assert sys.end_ms == 18920u64
+    assert sys.text == "Hello world"
+    assert sys.speaker == .Some("s1")
+
+    let mic = parse_raw_chunk(r#"{"source":"microphone","start_ms":0,"end_ms":500,"text":"Hi"}"#)?
+    assert mic.source == .Microphone
+    assert mic.source.role() == .Local
+    assert mic.speaker == .None
+
+    assert (try parse_raw_chunk(r#"{"source":"other","start_ms":0,"end_ms":1,"text":"x"}"#)) is .Err(_)
+    assert (try parse_raw_chunk(r#"{"source":"system","start_ms":20,"end_ms":10,"text":"x"}"#)) is .Err(_)
+    assert (try parse_raw_chunk("not-json")) is .Err(_)
+}
+
+test "parse_local_api_info requires v6 valid port and redacts token in Show" {
+    let info = parse_local_api_info(r#"{"version":6,"port":48291,"pid":1234,"token":"secret_tok_abc"}"#)?
+    assert info.version == 6u32
+    assert info.port == 48291u16
+    assert info.pid == 1234u64
+    assert std.Redacted.eq_str(info.token, "secret_tok_abc")
+    let rendered = "${info.token}"
+    assert !rendered.contains("secret_tok_abc")
+
+    assert (try parse_local_api_info(r#"{"version":5,"port":48291,"pid":1,"token":"t"}"#)) is .Err(_)
+    assert (try parse_local_api_info(r#"{"version":6,"port":0,"pid":1,"token":"t"}"#)) is .Err(_)
+    assert (try parse_local_api_info(r#"{"version":6,"port":1234,"pid":1,"token":"   "}"#)) is .Err(_)
+}
+
+test "build_utterance separates wall-clock emittedAtMs from meeting-relative offsets" {
+    let chunk = parse_raw_chunk(r#"{"source":"system","start_ms":12400,"end_ms":18920,"text":"Test","speaker":"s1"}"#)?
+    let wall_ms: i64 = 1_735_560_000_123
+    let u = build_utterance("mtg_1", "ses_9", 2u64, 1u64, chunk, wall_ms)
+    let encoded = encode_utterance(u)
+    let parsed = std.json.Value.parse(encoded)?
+    assert parsed.get_view("eventId").get()?.as_str().get()? == "mtg_1:system:12400:1"
+    assert parsed.get_view("sessionId").get()?.as_str().get()? == "ses_9"
+    assert parsed.get_view("meetingId").get()?.as_str().get()? == "mtg_1"
+    assert parsed.get_view("sourceEpoch").get()?.as_u64().get()? == 2u64
+    assert parsed.get_view("role").get()?.as_str().get()? == "remote"
+    assert parsed.get_view("speaker").get()?.as_str().get()? == "s1"
+    assert parsed.get_view("startMs").get()?.as_u64().get()? == 12400u64
+    assert parsed.get_view("endMs").get()?.as_u64().get()? == 18920u64
+    assert parsed.get_view("emittedAtMs").get()?.as_i64().get()? == wall_ms
+    assert parsed.get_view("isFinal").get()?.as_bool().get()? == true
+    assert parsed.get_view("seq").get()?.as_u64().get()? == 1u64
+}
+
+test "LineDecoder handles split lines CRLF reset and oversize line dropping" {
+    let d = LineDecoder.new(16u64)
+    let out: Vec<str> = []
+    d.feed("{\"a\":", mut out)?
+    assert out.len() == 0u64
+    d.feed("1}\r\n\n{\"b\":2}", mut out)?
+    assert out.len() == 1u64
+    assert out[0u64] == "{\"a\":1}"
+    assert d.pending_len() == 7u64
+
+    d.reset()
+    assert d.pending_len() == 0u64
+    d.feed("01234567890123456789\nok\n", mut out)?
+    assert d.dropped_oversize_count() == 1u64
+    assert out.len() == 2u64
+    assert out[1u64] == "ok"
+}
+
+test "CursorState round-trips through JSON and detects rotation or truncation" {
+    let st = CursorState.empty()
+    let idx = st.get_or_insert_index("mtg_42", FileIdentity { dev: 7u64, inode: 99u64, inode_hi: 0u64 })
+    st.meetings[idx].offset = 256u64
+    st.meetings[idx].next_seq = 5u64
+    st.meetings[idx].started_emitted = true
+    st.meetings[idx].reconciled_sent = false
+
+    let decoded = decode_cursor_state(encode_cursor_state(st))?
+    assert decoded.meetings.len() == 1u64
+    let m = decoded.meetings[0u64]
+    assert m.meeting_id == "mtg_42"
+    assert m.offset == 256u64
+    assert m.next_seq == 5u64
+    assert m.started_emitted
+    assert !m.reconciled_sent
+
+    assert !needs_cursor_reset(m, FileIdentity { dev: 7u64, inode: 99u64, inode_hi: 0u64 }, 300u64)
+    assert needs_cursor_reset(m, FileIdentity { dev: 7u64, inode: 99u64, inode_hi: 0u64 }, 100u64)
+    assert needs_cursor_reset(m, FileIdentity { dev: 7u64, inode: 100u64, inode_hi: 0u64 }, 300u64)
+}
+
+test "Outbox enforces FIFO ordering bounded eviction and idempotency keys" {
+    let q = Outbox.new(2u64)
+    let c1 = parse_raw_chunk(r#"{"source":"system","start_ms":1,"end_ms":2,"text":"one"}"#)?
+    let c2 = parse_raw_chunk(r#"{"source":"system","start_ms":3,"end_ms":4,"text":"two"}"#)?
+    let c3 = parse_raw_chunk(r#"{"source":"system","start_ms":5,"end_ms":6,"text":"three"}"#)?
+    q.enqueue(.Utterance(build_utterance("m1", "s1", 1u64, 1u64, c1, 1000)))
+    q.enqueue(.Utterance(build_utterance("m1", "s1", 1u64, 2u64, c2, 2000)))
+    q.enqueue(.Utterance(build_utterance("m1", "s1", 1u64, 3u64, c3, 3000)))
+    assert q.len() == 2u64
+    assert q.dropped_count() == 1u64
+    assert q.pop_front().get()?.idempotency_key() == "m1:system:3:2"
+
+    let rec = build_reconciled_payload("m1", "s1", 1u64, true, [c3], 4000)
+    q.enqueue(.Reconciled(rec))
+    assert q.pop_front().get()?.idempotency_key() == "m1:system:5:3"
+    assert q.pop_front().get()?.idempotency_key() == "reconciled:m1"
+    assert q.is_empty()
+}
+
+test "CommandDeduper suppresses duplicate commandIds across SSE and heartbeat" {
+    let d = CommandDeduper.new(2u64)
+    assert d.record_if_new("cmd_1")
+    assert !d.record_if_new("cmd_1")
+    assert d.record_if_new("cmd_2")
+    assert d.record_if_new("cmd_3")
+    assert !d.record_if_new("cmd_2")
+    assert d.record_if_new("cmd_1")
+    assert d.record_if_new("")
+    assert d.record_if_new("")
+}
+
+test "wire encoders and validators match shared contract" {
+    let pair_json = std.json.Value.parse(encode_pair_request(PairRequest {
+        code: "hxp_abc",
+        label: "Workstation",
+        bridge_version: VERSION,
+        platform: "linux",
+    }))?
+    assert pair_json.get_view("code").get()?.as_str().get()? == "hxp_abc"
+    assert pair_json.get_view("label").get()?.as_str().get()? == "Workstation"
+    assert pair_json.get_view("bridgeVersion").get()?.as_str().get()? == VERSION
+    assert pair_json.get_view("platform").get()?.as_str().get()? == "linux"
+
+    let hb_resp = parse_heartbeat_response(
+        r#"{"ok":true,"boundSessionId":"ses_1","policy":"hex_meet","activeSource":"hex","sourceEpoch":3,"captureMode":"active","commands":[{"commandId":"cmd_9","type":"capture.start","sessionId":"ses_1","sourceEpoch":3}]}"#,
+    )?
+    assert hb_resp.ok
+    assert hb_resp.bound_session_id == "ses_1"
+    assert hb_resp.source_epoch == 3u64
+    assert hb_resp.capture_mode == .Active
+    assert hb_resp.commands.len() == 1u64
+    assert hb_resp.commands[0u64].kind == .CaptureStart
+    assert hb_resp.commands[0u64].command_id == "cmd_9"
+
+    assert validate_server_url("http://127.0.0.1:8080/", false)? == "http://127.0.0.1:8080"
+    assert validate_server_url("https://example.com/", false)? == "https://example.com"
+    assert (try validate_server_url("http://example.com", false)) is .Err(_)
+    assert validate_server_url("http://example.com", true)? == "http://example.com"
+
+    assert extract_origin_match(.Some("http://127.0.0.1:3000"), ["http://127.0.0.1:3000"]) == .Some("http://127.0.0.1:3000")
+    assert extract_origin_match(.Some("http://127.0.0.1:3000.evil"), ["http://127.0.0.1:3000"]) == .None
+    assert extract_origin_match(.Some("http://127.0.0.1:3000"), ["*"]) == .None
+}

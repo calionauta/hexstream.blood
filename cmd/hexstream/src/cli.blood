@@ -1,0 +1,274 @@
+namespace hexstream.cli
+
+/// Parsed CLI command and options.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help,
+    Version,
+    Pair {
+        url: str,
+        code: str,
+        label: str,
+        config_path: Option<str>,
+        data_dir: Option<str>,
+        auth_header: hexstream.AuthHeaderKind,
+        allow_http: bool,
+    },
+    Run {
+        config_path: Option<str>,
+        state_path: Option<str>,
+        data_dir: Option<str>,
+    },
+    Push {
+        config_path: Option<str>,
+        state_path: Option<str>,
+        data_dir: Option<str>,
+        session_id: str,
+    },
+    Serve {
+        data_dir: Option<str>,
+        state_path: Option<str>,
+        port: u16,
+        token: Option<str>,
+        allow_origins: Vec<str>,
+    },
+    Watch {
+        data_dir: Option<str>,
+        state_path: Option<str>,
+        session_id: str,
+    },
+    Status {
+        config_path: Option<str>,
+        data_dir: Option<str>,
+    },
+}
+
+pub fn usage_text() -> str {
+    "hexstream ${hexstream.VERSION} - Blood Hex live transcript bridge
+
+USAGE:
+  hexstream <COMMAND> [OPTIONS]
+
+COMMANDS:
+  pair     Pair this machine with a remote server using a one-time code
+  run      Run paired bridge (SSE commands, 5s heartbeat, watch tailer, HTTP push)
+  push     Tail Blood Hex transcripts and push utterances/reconciled payloads
+  serve    Serve localhost SSE on 127.0.0.1:7742 with token auth & exact CORS
+  watch    Stream Blood Hex transcript events as NDJSON to stdout
+  status   Show Blood Hex discovery, local API health, and pairing status
+
+COMMON OPTIONS:
+  --data-dir <PATH>      Override Blood Hex data directory (or HEX_DATA_DIR)
+  --config <PATH>        Override config file path (or HEXSTREAM_CONFIG)
+  --state <PATH>         Override cursor state file path (or HEXSTREAM_STATE)
+  --help, -h             Show this help message
+  --version, -v          Show version information
+
+SUBCOMMAND OPTIONS:
+  pair   --url <URL> --code <CODE> [--label <NAME>] [--allow-http] [--header bearer|x-hexstream-token]
+  push   [--session-id <ID>]
+  serve  [--port <PORT>] [--token <TOKEN>] [--allow-origin <ORIGIN>]...
+  watch  [--session-id <ID>]
+"
+}
+
+priv fn take_flag_value(args: [str], idx: u64, flag: str) -> str fails { hexstream.ParseError } {
+    if idx + 1u64 >= args.len() {
+        fail hexstream.ParseError.new("missing value for flag '$flag'")
+    }
+    args[idx + 1u64].clone()
+}
+
+priv fn parse_u16_port(raw: str) -> u16 fails { hexstream.ParseError } {
+    let parsed: Option<u64> = try raw.parse_u64()
+    let .Some(n) = parsed else {
+        fail hexstream.ParseError.new("invalid port '$raw'")
+    }
+    if n == 0u64 || n > 65535u64 {
+        fail hexstream.ParseError.new("port out of range (1..65535): $n")
+    }
+    n.to_u16()
+}
+
+priv fn parse_auth_header(raw: str) -> hexstream.AuthHeaderKind fails { hexstream.ParseError } {
+    match hexstream.AuthHeaderKind.from_str(raw) {
+        .Some(k) => k,
+        .None => fail hexstream.ParseError.new("unsupported auth header '$raw' (expected bearer or x-hexstream-token)"),
+    }
+}
+
+priv fn parse_pair(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let url = ""
+    let code = ""
+    let label = "My Computer"
+    let config_path: Option<str> = .None
+    let data_dir: Option<str> = .None
+    let auth_header = hexstream.AuthHeaderKind.Bearer
+    let allow_http = false
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--url" => { url = take_flag_value(args, i, "--url")?; continue(i + 2u64) },
+            "--code" => { code = take_flag_value(args, i, "--code")?; continue(i + 2u64) },
+            "--label" => { label = take_flag_value(args, i, "--label")?; continue(i + 2u64) },
+            "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
+            "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--header" => { auth_header = parse_auth_header(take_flag_value(args, i, "--header")?)?; continue(i + 2u64) },
+            "--allow-http" => { allow_http = true; continue(i + 1u64) },
+            "--help" | "-h" => return .Help,
+            other => fail hexstream.ParseError.new("unknown flag for pair: '$other'"),
+        }
+    }
+    if url.len() == 0u64 { fail hexstream.ParseError.new("pair requires --url <URL>") }
+    if code.len() == 0u64 { fail hexstream.ParseError.new("pair requires --code <CODE>") }
+    .Pair { url, code, label, config_path, data_dir, auth_header, allow_http }
+}
+
+priv fn parse_run(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let config_path: Option<str> = .None
+    let state_path: Option<str> = .None
+    let data_dir: Option<str> = .None
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
+            "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
+            "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--help" | "-h" => return .Help,
+            other => fail hexstream.ParseError.new("unknown flag for run: '$other'"),
+        }
+    }
+    .Run { config_path, state_path, data_dir }
+}
+
+priv fn parse_push(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let config_path: Option<str> = .None
+    let state_path: Option<str> = .None
+    let data_dir: Option<str> = .None
+    let session_id = ""
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
+            "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
+            "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--session-id" => { session_id = take_flag_value(args, i, "--session-id")?; continue(i + 2u64) },
+            "--help" | "-h" => return .Help,
+            other => fail hexstream.ParseError.new("unknown flag for push: '$other'"),
+        }
+    }
+    .Push { config_path, state_path, data_dir, session_id }
+}
+
+priv fn parse_serve(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let data_dir: Option<str> = .None
+    let state_path: Option<str> = .None
+    let port = hexstream.DEFAULT_SSE_PORT
+    let token: Option<str> = .None
+    let allow_origins: Vec<str> = []
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
+            "--port" => { port = parse_u16_port(take_flag_value(args, i, "--port")?)?; continue(i + 2u64) },
+            "--token" => { token = .Some(take_flag_value(args, i, "--token")?); continue(i + 2u64) },
+            "--allow-origin" => { allow_origins.push(take_flag_value(args, i, "--allow-origin")?); continue(i + 2u64) },
+            "--help" | "-h" => return .Help,
+            other => fail hexstream.ParseError.new("unknown flag for serve: '$other'"),
+        }
+    }
+    .Serve { data_dir, state_path, port, token, allow_origins }
+}
+
+priv fn parse_watch(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let data_dir: Option<str> = .None
+    let state_path: Option<str> = .None
+    let session_id = ""
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
+            "--session-id" => { session_id = take_flag_value(args, i, "--session-id")?; continue(i + 2u64) },
+            "--help" | "-h" => return .Help,
+            other => fail hexstream.ParseError.new("unknown flag for watch: '$other'"),
+        }
+    }
+    .Watch { data_dir, state_path, session_id }
+}
+
+priv fn parse_status(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let config_path: Option<str> = .None
+    let data_dir: Option<str> = .None
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
+            "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--help" | "-h" => return .Help,
+            other => fail hexstream.ParseError.new("unknown flag for status: '$other'"),
+        }
+    }
+    .Status { config_path, data_dir }
+}
+
+/// Parses CLI arguments (excluding argv[0]).
+pub fn parse_args(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    if args.len() == 0u64 {
+        return .Help
+    }
+    match args[0u64] {
+        "--help" | "-h" | "help" => .Help,
+        "--version" | "-v" | "version" => .Version,
+        "pair" => parse_pair(args)?,
+        "run" => parse_run(args)?,
+        "push" => parse_push(args)?,
+        "serve" => parse_serve(args)?,
+        "watch" => parse_watch(args)?,
+        "status" => parse_status(args)?,
+        other => fail hexstream.ParseError.new("unknown command '$other' (run 'hexstream --help')"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let args = std.os.args()
+        let cmd = match try parse_args(args) {
+            .Ok(c) => c,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.message}")
+                return 2u8
+            },
+        }
+        match cmd {
+            .Help => {
+                std.sys.Stdio.write_out(usage_text()) ?? ()
+                0u8
+            },
+            .Version => {
+                std.sys.Stdio.write_out("hexstream ${hexstream.VERSION}\n") ?? ()
+                0u8
+            },
+            .Pair { url, code, label, config_path, data_dir, auth_header, allow_http } =>
+                hexstream.runtime.run_pair(url, code, label, config_path, data_dir, auth_header, allow_http),
+            .Run { config_path, state_path, data_dir } =>
+                hexstream.runtime.run_bridge(hexstream.runtime.RunOptions { config_path, state_path, data_dir }),
+            .Push { config_path, state_path, data_dir, session_id } =>
+                hexstream.runtime.run_push(hexstream.runtime.PushOptions { config_path, state_path, data_dir, session_id }),
+            .Serve { data_dir, state_path, port, token, allow_origins } =>
+                hexstream.runtime.run_serve(hexstream.runtime.ServeOptions { data_dir, state_path, port, token, allow_origins }),
+            .Watch { data_dir, state_path, session_id } =>
+                hexstream.runtime.run_watch(hexstream.runtime.WatchOptions { data_dir, state_path, session_id }),
+            .Status { config_path, data_dir } =>
+                hexstream.runtime.run_status(config_path, data_dir),
+        }
+    }
+}

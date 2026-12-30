@@ -1,0 +1,336 @@
+namespace hexstream
+
+priv fn parse_json_object(text: str, ctx: str) -> std.json.Value fails { ParseError } {
+    let val = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(err) => fail ParseError.new("invalid $ctx JSON: $err"),
+    }
+    if !val.is_object() {
+        fail ParseError.new("$ctx must be a JSON object")
+    }
+    val
+}
+
+priv fn get_opt_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn get_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    match get_opt_str(v, key) {
+        .Some(s) => s,
+        .None => fallback,
+    }
+}
+
+priv fn get_req_str(v: view std.json.Value, key: str, ctx: str) -> str fails { ParseError } {
+    match get_opt_str(v, key) {
+        .Some(s) => s,
+        .None => fail ParseError.new("$ctx missing string field '$key'"),
+    }
+}
+
+priv fn get_opt_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn get_opt_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(field) => field.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn get_opt_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn get_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match get_opt_bool(v, key) {
+        .Some(b) => b,
+        .None => fallback,
+    }
+}
+
+priv fn get_u64_or(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    match get_opt_u64(v, key) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+/// Parses one JSON line from `transcript.rolling.ndjson` or `transcript.ndjson`.
+pub fn parse_raw_chunk(line: str) -> RawChunk fails { ParseError } {
+    let val = parse_json_object(line, "transcript chunk")?
+    let src_raw = get_req_str(val, "source", "transcript chunk")?
+    let .Some(source) = Source.from_str(src_raw) else {
+        fail ParseError.new("unsupported transcript source '$src_raw'")
+    }
+    let .Some(start_ms) = get_opt_u64(val, "start_ms") else {
+        fail ParseError.new("transcript chunk missing non-negative integer 'start_ms'")
+    }
+    let .Some(end_ms) = get_opt_u64(val, "end_ms") else {
+        fail ParseError.new("transcript chunk missing non-negative integer 'end_ms'")
+    }
+    if end_ms < start_ms {
+        fail ParseError.new("transcript chunk end_ms ($end_ms) precedes start_ms ($start_ms)")
+    }
+    let text = get_req_str(val, "text", "transcript chunk")?
+    let speaker: Option<str> = match get_opt_str(val, "speaker") {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+        .None => .None,
+    }
+    RawChunk { source, start_ms, end_ms, text, speaker }
+}
+
+/// Parses all non-blank lines in a reconciled `transcript.ndjson` file.
+pub fn parse_reconciled_chunks(ndjson: str) -> Vec<RawChunk> fails { ParseError } {
+    let out: Vec<RawChunk> = []
+    let bytes = std.bytes.of_str(ndjson)
+    let src = bytes.view_of()
+    let at: u64 = 0u64
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        if end == start {
+            continue
+        }
+        let line = match try std.text.from_utf8_slice(src[start..end]) {
+            .Ok(s) => s.trim(),
+            .Err(err) => fail ParseError.new("invalid utf-8 in transcript.ndjson: $err"),
+        }
+        if line.len() > 0u64 {
+            out.push(parse_raw_chunk(line)?)
+        }
+    }
+    out
+}
+
+/// Parses Blood Hex `manifest.json`.
+pub fn parse_manifest(text: str, fallback_id: str) -> MeetingManifest fails { ParseError } {
+    let val = parse_json_object(text, "manifest")?
+    let id = get_str_or(val, "id", fallback_id)
+    let status = get_str_or(val, "status", "")
+    let started_at_ms = get_opt_i64(val, "started_at_ms")
+    let ended_at_ms = get_opt_i64(val, "ended_at_ms")
+    let echo_suppressed = match get_opt_bool(val, "echo_suppressed") {
+        .Some(b) => b,
+        .None => status == "complete",
+    }
+    MeetingManifest { id, status, started_at_ms, ended_at_ms, echo_suppressed }
+}
+
+/// Parses Blood Hex `local-api.json` v6 discovery file and wraps its token in `std.Redacted`.
+pub fn parse_local_api_info(text: str) -> LocalApiInfo fails { ParseError } {
+    let val = parse_json_object(text, "local-api.json")?
+    let .Some(ver_u64) = get_opt_u64(val, "version") else {
+        fail ParseError.new("local-api.json missing integer 'version'")
+    }
+    if ver_u64 != LOCAL_API_VERSION.to_u64() {
+        fail ParseError.new("unsupported local-api version $ver_u64 (expected $LOCAL_API_VERSION)")
+    }
+    let .Some(port_u64) = get_opt_u64(val, "port") else {
+        fail ParseError.new("local-api.json missing integer 'port'")
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail ParseError.new("local-api.json invalid port $port_u64")
+    }
+    let pid = get_u64_or(val, "pid", 0u64)
+    let token = get_req_str(val, "token", "local-api.json")?
+    if token.trim().len() == 0u64 {
+        fail ParseError.new("local-api.json token must not be empty")
+    }
+    LocalApiInfo {
+        version: ver_u64.to_u32(),
+        port: port_u64.to_u16(),
+        pid,
+        token: std.Redacted.new(token),
+    }
+}
+
+priv fn decode_command_value(val: view std.json.Value, fallback_type: str) -> BridgeCommand {
+    let raw_type = get_str_or(val, "type", fallback_type)
+    let mode: Option<CaptureMode> = match get_opt_str(val, "captureMode") {
+        .Some(m) => CaptureMode.from_str(m),
+        .None => .None,
+    }
+    BridgeCommand {
+        command_id: get_str_or(val, "commandId", ""),
+        kind: BridgeCommandKind.from_str(raw_type),
+        raw_type,
+        session_id: get_opt_str(val, "sessionId"),
+        policy: get_opt_str(val, "policy"),
+        active_source: get_opt_str(val, "activeSource"),
+        source_epoch: get_opt_u64(val, "sourceEpoch"),
+        capture_mode: mode,
+    }
+}
+
+/// Parses a bridge command delivered over SSE (`event_name`, `data`).
+pub fn parse_bridge_command(event_name: str, data: str) -> BridgeCommand fails { ParseError } {
+    let val = parse_json_object(data, "bridge command")?
+    decode_command_value(val, event_name)
+}
+
+/// Parses the response from `POST /api/bridge/pair`.
+pub fn parse_pair_response(text: str) -> PairResponse fails { ParseError } {
+    let val = parse_json_object(text, "pair response")?
+    let ok = get_bool_or(val, "ok", false)
+    if !ok {
+        let code = get_str_or(val, "error", "pair_rejected")
+        fail ParseError.new("pairing rejected: $code")
+    }
+    let device_id = get_req_str(val, "deviceId", "pair response")?
+    let token = get_req_str(val, "token", "pair response")?
+    if token.len() == 0u64 {
+        fail ParseError.new("pair response returned empty token")
+    }
+    let label = get_str_or(val, "label", "")
+    let policy = get_str_or(val, "policy", "hex_meet")
+    let interval = get_u64_or(val, "heartbeatIntervalMs", DEFAULT_HEARTBEAT_INTERVAL_MS)
+    PairResponse {
+        ok,
+        device_id,
+        token: std.Redacted.new(move token),
+        label,
+        policy,
+        heartbeat_interval_ms: if interval == 0u64 { DEFAULT_HEARTBEAT_INTERVAL_MS } else { interval },
+    }
+}
+
+/// Parses the response from `POST /api/bridge/heartbeat`.
+pub fn parse_heartbeat_response(text: str) -> HeartbeatResponse fails { ParseError } {
+    let val = parse_json_object(text, "heartbeat response")?
+    let mode: CaptureMode = match get_opt_str(val, "captureMode") {
+        .Some(m) => match CaptureMode.from_str(m) {
+            .Some(cm) => cm,
+            .None => .Standby,
+        },
+        .None => .Standby,
+    }
+    let commands: Vec<BridgeCommand> = []
+    if val.get_view("commands") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(item) && item.is_object() {
+                commands.push(decode_command_value(item, ""))
+            }
+        }
+    }
+    HeartbeatResponse {
+        ok: get_bool_or(val, "ok", false),
+        bound_session_id: get_str_or(val, "boundSessionId", ""),
+        policy: get_str_or(val, "policy", ""),
+        active_source: get_str_or(val, "activeSource", "none"),
+        source_epoch: get_u64_or(val, "sourceEpoch", 0u64),
+        capture_mode: mode,
+        commands,
+    }
+}
+
+/// Parses the response from `POST /api/bridge/utterances`.
+pub fn parse_utterance_ack(text: str) -> UtteranceAck fails { ParseError } {
+    let val = parse_json_object(text, "utterance ack")?
+    UtteranceAck {
+        ok: get_bool_or(val, "ok", false),
+        accepted: get_bool_or(val, "accepted", false),
+        deduplicated: get_bool_or(val, "deduplicated", false),
+        reason: get_str_or(val, "reason", ""),
+        seq: get_u64_or(val, "seq", 0u64),
+        source_epoch: get_u64_or(val, "sourceEpoch", 0u64),
+    }
+}
+
+/// Parses the response from `POST /api/bridge/reconciled`.
+pub fn parse_reconciled_ack(text: str) -> ReconciledAck fails { ParseError } {
+    let val = parse_json_object(text, "reconciled ack")?
+    ReconciledAck {
+        ok: get_bool_or(val, "ok", false),
+        recorded: get_bool_or(val, "recorded", false),
+    }
+}
+
+/// Extracts optional health fields from Blood Hex `/health` or `/capabilities`.
+pub fn parse_health_response(text: str) -> HexHealthPatch {
+    let .Ok(val) = try std.json.Value.parse(text) else {
+        return HexHealthPatch { version: .None, model_loaded: .None, model_name: .None, audio_tracks: .None }
+    }
+    if !val.is_object() {
+        return HexHealthPatch { version: .None, model_loaded: .None, model_name: .None, audio_tracks: .None }
+    }
+    let loaded: Option<bool> = match get_opt_bool(val, "modelLoaded") {
+        .Some(b) => .Some(b),
+        .None => get_opt_bool(val, "model_loaded"),
+    }
+    let name: Option<str> = match get_opt_str(val, "modelName") {
+        .Some(s) => .Some(s),
+        .None => match get_opt_str(val, "model_name") {
+            .Some(s) => .Some(s),
+            .None => get_opt_str(val, "model"),
+        },
+    }
+    let tracks: Option<str> = match get_opt_str(val, "audioTracks") {
+        .Some(s) => .Some(s),
+        .None => get_opt_str(val, "audio_tracks"),
+    }
+    HexHealthPatch {
+        version: get_opt_str(val, "version"),
+        model_loaded: loaded,
+        model_name: name,
+        audio_tracks: tracks,
+    }
+}
+
+priv fn extract_meeting_id_from_view(v: view std.json.Value) -> Option<str> {
+    if get_opt_str(v, "meetingId") is .Some(s) {
+        if s.len() > 0u64 { return .Some(s) }
+    }
+    if get_opt_str(v, "meeting_id") is .Some(s) {
+        if s.len() > 0u64 { return .Some(s) }
+    }
+    if get_opt_str(v, "activeMeetingId") is .Some(s) {
+        if s.len() > 0u64 { return .Some(s) }
+    }
+    if get_opt_str(v, "id") is .Some(s) {
+        if s.len() > 0u64 { return .Some(s) }
+    }
+    .None
+}
+
+/// Extracts active meeting state from Blood Hex `/control` (`meetings.status`) or `meetings.start`.
+pub fn parse_meetings_status(text: str) -> MeetingsSnapshot {
+    let .Ok(val) = try std.json.Value.parse(text) else {
+        return MeetingsSnapshot { active: false, meeting_id: "" }
+    }
+    if !val.is_object() {
+        return MeetingsSnapshot { active: false, meeting_id: "" }
+    }
+    let active = match get_opt_bool(val, "active") {
+        .Some(b) => b,
+        .None => match get_opt_bool(val, "recording") {
+            .Some(b) => b,
+            .None => match get_opt_str(val, "state") {
+                .Some(st) => st == "recording" || st == "active",
+                .None => false,
+            },
+        },
+    }
+    let meeting_id = match extract_meeting_id_from_view(val) {
+        .Some(id) => id,
+        .None => match val.get_view("meeting") {
+            .Some(sub) => match extract_meeting_id_from_view(sub) {
+                .Some(id) => id,
+                .None => "",
+            },
+            .None => "",
+        },
+    }
+    MeetingsSnapshot { active: active || meeting_id.len() > 0u64, meeting_id }
+}
