@@ -269,3 +269,157 @@ test "LocalSseExchange enforces constant-time token auth and exact-origin CORS" 
         assert health_res.header("Access-Control-Allow-Origin") == .Some("http://127.0.0.1:3000")
     }
 }
+
+test "LocalApiClient defaults model_loaded true on HTTP 200 unless explicitly false" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-model-loaded")?
+        defer tmp.close_quiet()
+        let api = hexstream.LocalApiInfo {
+            version: 6u32,
+            port: 40009u16,
+            pid: 10u64,
+            token: std.Redacted.new("tok_m"),
+        }
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_get("/health", 200u16, r#"{"ok":true,"version":"4.0.0-dev"}"#)
+            http.ClientStubCtrl.on_post("/control", 200u16, r#"{"active":false}"#)
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(move api))
+            let omitted = client.probe_health_only(.Active, "")
+            assert omitted.hex_running
+            assert omitted.model_loaded
+
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/health", 200u16, r#"{"ok":true,"model_loaded":false}"#)
+            http.ClientStubCtrl.on_post("/control", 200u16, r#"{"active":false}"#)
+            let explicit_false = client.probe_health_only(.Active, "")
+            assert explicit_false.hex_running
+            assert !explicit_false.model_loaded
+
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/health", 200u16, r#"{"ok":true,"modelLoaded":true}"#)
+            http.ClientStubCtrl.on_post("/control", 200u16, r#"{"active":false}"#)
+            let explicit_true = client.probe_health_only(.Active, "")
+            assert explicit_true.hex_running
+            assert explicit_true.model_loaded
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "standalone PushClient posts directly to url with optional token and skips reconciled" {
+    let chunk = hexstream.parse_raw_chunk(r#"{"source":"system","start_ms":50,"end_ms":150,"text":"Direct"}"#)?
+    let u = hexstream.build_utterance("mtg_d", "ses_d", 1u64, 1u64, chunk, 1_735_560_000_000)
+    let rec = hexstream.build_reconciled_payload("mtg_d", "ses_d", 1u64, true, [chunk], 1_735_560_001_000)
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        http.ClientStubCtrl.on_post("/webhook", 204u16, "")
+        let pusher = PushClient.new_standalone(
+            "https://hooks.example.com/webhook",
+            .Some(std.Redacted.new("tok_direct")),
+            .XHexstreamToken,
+        )
+        pusher.enqueue(.Utterance(u.clone()))
+        pusher.enqueue(.Reconciled(rec))
+        assert pusher.flush() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://hooks.example.com/webhook"
+        assert reqs[0u64].headers.get("X-Hexstream-Token") == .Some("tok_direct")
+        assert reqs[0u64].headers.get("Idempotency-Key") == .Some("mtg_d:system:50:1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        http.ClientStubCtrl.clear_requests()
+        let anon = PushClient.new_standalone("http://127.0.0.1:9999/webhook", .None, .Bearer)
+        anon.enqueue(.Utterance(u))
+        assert anon.flush() == 1u64
+        assert http.ClientStubCtrl.requests()[0u64].headers.get("Authorization") == .None
+    }
+}
+
+test "HexTailer.new_ephemeral replays from byte 0 without modifying persisted state.json" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-ephemeral")?
+        defer tmp.close_quiet()
+        let meetings_dir = tmp.join("meetings")?
+        let meeting_dir = join_path(meetings_dir, "mtg_ep")
+        let state_path = tmp.join("state.json")?
+        std.sys.Fs.make_dir_all(meeting_dir)?
+        std.sys.Fs.write(
+            join_path(meeting_dir, "transcript.rolling.ndjson"),
+            std.bytes.of_str("{\"source\":\"system\",\"start_ms\":10,\"end_ms\":20,\"text\":\"Replay me\"}\n"),
+        )?
+        let persisted = "{\"version\":1,\"meetings\":[{\"meetingId\":\"mtg_ep\",\"dev\":1,\"inode\":2,\"inodeHi\":0,\"offset\":999,\"nextSeq\":9,\"startedEmitted\":true,\"endedEmitted\":false,\"reconciledSent\":false}]}"
+        std.sys.Fs.write(state_path, std.bytes.of_str(persisted))?
+
+        let tailer = HexTailer.new_ephemeral(meetings_dir)
+        defer tailer.close()
+        let events: Vec<hexstream.SinkEvent> = []
+        tailer.scan_all("ses_ep", 1u64, mut events)
+        let saw_replay = false
+        for ev in events {
+            if ev is .Utterance(u) && u.text == "Replay me" {
+                saw_replay = true
+            }
+        }
+        assert saw_replay
+        assert std.sys.Fs.read_text(state_path)? == persisted
+    }
+}
+
+test "SseServerState.update_health updates /health payload and reports change once" {
+    let initial = hexstream.HexHealthStatus.default(.Dev)
+    let updated = hexstream.HexHealthStatus.default(.Dev)
+    updated.hex_running = true
+    updated.hex_version = "4.0.0-dev"
+    updated.model_loaded = true
+    updated.model_name = "nemotron"
+    provide {
+        std.sys.Random.Live,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        SseServerState.Live(std.Redacted.new("tok_h"), [], initial),
+        LocalSseExchange,
+    } {
+        assert SseServerState.update_health(updated)
+        assert !SseServerState.update_health(updated)
+        let srv = http.TestServer.new()?
+        let res = srv.get("/health")
+        assert res.status == 200u16
+        let parsed = std.json.Value.parse(res.body_text()?)?
+        assert parsed.get_view("hexRunning").get()?.as_bool().get()? == true
+        assert parsed.get_view("hexVersion").get()?.as_str().get()? == "4.0.0-dev"
+        assert parsed.get_view("modelLoaded").get()?.as_bool().get()? == true
+        assert parsed.get_view("modelName").get()?.as_str().get()? == "nemotron"
+    }
+}
+
+test "PushClient.send_heartbeat includes sentAtMs and standalone run_push rejects non-loopback http" {
+    let status = hexstream.HexHealthStatus.default(.Dev)
+    provide {
+        std.sys.Clock.Test,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Random.Live,
+        std.sys.Stdio.Null,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.os.Libc,
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        http.ClientStubCtrl.on_post(
+            "/api/bridge/heartbeat",
+            200u16,
+            r#"{"ok":true,"boundSessionId":"","policy":"hex_meet","activeSource":"none","sourceEpoch":0,"captureMode":"standby","commands":[]}"#,
+        )
+        let pusher = PushClient.new("https://example.com", std.Redacted.new("hxs_tok"), .Bearer)
+        assert pusher.send_heartbeat(status, 1_735_560_012_345) is .Ok(_)
+        let hb_req = http.ClientStubCtrl.requests()[0u64]
+        if hb_req.body is .Bytes { data } {
+            let text_opt: Option<str> = try std.text.from_utf8_slice(data)
+            let parsed = std.json.Value.parse(text_opt.get()?)?
+            assert parsed.get_view("sentAtMs").get()?.as_i64().get()? == 1_735_560_012_345
+        }
+        assert run_push(PushOptions { direct_url: .Some("http://example.com/hook"), allow_http: false }) == 2u8
+    }
+}

@@ -18,6 +18,70 @@ pub enum SinkOutcome {
     Fatal,
 }
 
+/// Combines two sink outcomes without suppressing failures.
+pub fn combine_sink_outcomes(a: SinkOutcome, b: SinkOutcome) -> SinkOutcome {
+    if a == .Fatal || b == .Fatal {
+        return .Fatal
+    }
+    if a == .Retryable || b == .Retryable {
+        return .Retryable
+    }
+    .Delivered
+}
+
+/// Returns `true` when `ev` passes `filter` (lifecycle and health events always pass).
+pub fn ChannelFilter.allows_event(f: ChannelFilter, ev: SinkEvent) -> bool {
+    match ev {
+        .Utterance(u) => f.allows_role(u.role),
+        .MeetingStarted { .. } | .MeetingEnded { .. } | .MeetingReconciled(_) | .Health(_) => true,
+    }
+}
+
+/// Pure in-process event sink interface.
+pub trait Sink {
+    fn emit(mut s: Self, ev: SinkEvent) -> SinkOutcome
+}
+
+/// In-memory sink recording emitted events in order (for tests and custom embedding).
+@derive(Eq, Show)
+pub struct MemorySink {
+    pub events: Vec<SinkEvent>,
+}
+
+pub fn MemorySink.new() -> MemorySink {
+    MemorySink { events: [] }
+}
+
+pub fn MemorySink.len(m: MemorySink) -> u64 {
+    m.events.len()
+}
+
+impl Sink for MemorySink {
+    fn emit(mut s: MemorySink, ev: SinkEvent) -> SinkOutcome {
+        s.events.push(ev.clone())
+        .Delivered
+    }
+}
+
+/// Composite sink forwarding every event to both `first` and `second` in order.
+@derive(Copy)
+pub struct FanoutSink<A: Sink, B: Sink> {
+    pub first: A,
+    pub second: B,
+}
+
+pub fn FanoutSink.new<A: Sink, B: Sink>(move first: A, move second: B) -> FanoutSink<A, B> {
+    FanoutSink { first, second }
+}
+
+impl<A: Sink, B: Sink> Sink for FanoutSink<A, B> {
+    fn emit(mut s: FanoutSink<A, B>, ev: SinkEvent) -> SinkOutcome {
+        let a = s.first.emit(ev)
+        let b = s.second.emit(ev)
+        combine_sink_outcomes(a, b)
+    }
+}
+
 /// Builds a normalized wire `Utterance` from a raw Blood Hex chunk.
 /// `emitted_at_ms` must be the caller's wall-clock Unix epoch ms, distinct from meeting-relative `start_ms`/`end_ms`.
 pub fn build_utterance(

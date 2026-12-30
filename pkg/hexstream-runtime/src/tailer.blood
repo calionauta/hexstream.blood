@@ -20,6 +20,7 @@ pub struct HexTailer {
     pub state: hexstream.CursorState,
     decoders: Vec<MeetingDecoder>,
     watcher: Option<watch.Watch>,
+    persist_state: bool,
     dirty: bool,
 }
 
@@ -34,6 +35,20 @@ pub fn HexTailer.new(
         state,
         decoders: [],
         watcher: .None,
+        persist_state: true,
+        dirty: false,
+    }
+}
+
+/// Creates an ephemeral tailer starting at byte 0 that never reads or writes `state.json`.
+pub fn HexTailer.new_ephemeral(meetings_dir: str) -> HexTailer {
+    HexTailer {
+        meetings_dir: meetings_dir.clone(),
+        state_path: "",
+        state: hexstream.CursorState.empty(),
+        decoders: [],
+        watcher: .None,
+        persist_state: false,
         dirty: false,
     }
 }
@@ -63,7 +78,7 @@ pub fn HexTailer.attach(mut t: HexTailer) -> bool needs { std.sys.Fs } {
 
 /// Closes the underlying OS watcher and flushes any dirty cursor state atomically.
 pub fn HexTailer.close(move t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
-    if t.dirty {
+    if t.persist_state && t.dirty {
         match try save_cursor_state(t.state_path, t.state) {
             .Ok(()) => (),
             .Err(_) => (),
@@ -76,7 +91,7 @@ pub fn HexTailer.close(move t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
 
 /// Flushes dirty cursor state to `state_path` (always outside Blood Hex's data dir).
 pub fn HexTailer.flush_state(mut t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
-    if !t.dirty {
+    if !t.persist_state || !t.dirty {
         return
     }
     if (try save_cursor_state(t.state_path, t.state)) is .Ok(()) {

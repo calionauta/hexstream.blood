@@ -1,15 +1,17 @@
 namespace hexstream.runtime
 
-/// HTTP push client matching the shared bridge wire contract with bounded outbox and retries.
+/// HTTP push client matching the shared bridge wire contract and standalone webhook push mode.
 pub struct PushClient {
     pub server_url: str,
-    pub token: std.Redacted<str>,
+    pub direct_mode: bool,
+    pub token: Option<std.Redacted<str>>,
     pub auth_header: hexstream.AuthHeaderKind,
     pub outbox: hexstream.Outbox,
     pub retry_attempts: u64,
     pub retry_base_ms: u64,
 }
 
+/// Creates a paired bridge push client targeting `<server_url>/api/bridge/{utterances,reconciled}`.
 pub fn PushClient.new(
     server_url: str,
     move token: std.Redacted<str>,
@@ -18,6 +20,25 @@ pub fn PushClient.new(
 ) -> PushClient {
     PushClient {
         server_url: hexstream.trim_end_byte(server_url, '/'),
+        direct_mode: false,
+        token: .Some(move token),
+        auth_header,
+        outbox: hexstream.Outbox.new(outbox_capacity),
+        retry_attempts: 3u64,
+        retry_base_ms: 150u64,
+    }
+}
+
+/// Creates a standalone push client posting utterance JSON directly to `target_url` with no config file.
+pub fn PushClient.new_standalone(
+    target_url: str,
+    move token: Option<std.Redacted<str>>,
+    auth_header: hexstream.AuthHeaderKind,
+    outbox_capacity: u64 = hexstream.DEFAULT_OUTBOX_CAPACITY,
+) -> PushClient {
+    PushClient {
+        server_url: target_url.clone(),
+        direct_mode: true,
         token,
         auth_header,
         outbox: hexstream.Outbox.new(outbox_capacity),
@@ -59,22 +80,28 @@ priv fn is_retryable_status(status: u16) -> bool {
     status == 408u16 || status == 429u16 || status >= 500u16
 }
 
-priv fn post_authed_json(
-    server_url: str,
-    path: str,
+priv fn post_json_request(
+    url: str,
     auth_header: hexstream.AuthHeaderKind,
-    token: std.Redacted<str>,
+    token_opt: Option<std.Redacted<str>>,
     body: str,
     idempotency_key: Option<str>,
     retry_attempts: u64,
     retry_base_ms: u64,
 ) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
-    let url = "${server_url}${path}"
-    let hdr_val = hexstream.auth_header_value(auth_header, std.Redacted.expose(token).to_owned())
     let req = http.ClientRequest.post(url)
-        .with_header(auth_header.header_name(), hdr_val)?
         .with_json_body(body)
         .with_timeout(push_timeout())
+    let req = if token_opt is .Some(tok) {
+        let raw_tok = std.Redacted.expose(tok).to_owned()
+        if raw_tok.len() > 0u64 {
+            req.with_header(auth_header.header_name(), hexstream.auth_header_value(auth_header, raw_tok))?
+        } else {
+            req
+        }
+    } else {
+        req
+    }
     let req = match idempotency_key {
         .Some(key) => req.with_header("Idempotency-Key", key)?,
         .None => req,
@@ -119,16 +146,17 @@ pub fn pair_device(
     hexstream.parse_pair_response(text)?
 }
 
-/// Sends `POST /api/bridge/heartbeat` and decodes any piggybacked commands.
+/// Sends `POST /api/bridge/heartbeat` (including optional `sentAtMs`) and decodes piggybacked commands.
 pub fn PushClient.send_heartbeat(
     c: PushClient,
     status: hexstream.HexHealthStatus,
+    sent_at_ms: i64 = 0,
 ) -> Result<hexstream.HeartbeatResponse, str> needs { http.Client, std.sys.Clock } {
-    let body = hexstream.encode_heartbeat_request(hexstream.VERSION, status)
+    let body = hexstream.encode_heartbeat_request(hexstream.VERSION, status, sent_at_ms)
+    let url = "${c.server_url}/api/bridge/heartbeat"
     let res: Result<http.ClientResponse, str> = try {
-        .Ok(post_authed_json(
-            c.server_url,
-            "/api/bridge/heartbeat",
+        .Ok(post_json_request(
+            url,
             c.auth_header,
             c.token,
             body,
@@ -160,7 +188,11 @@ pub fn PushClient.send_heartbeat(
 }
 
 /// Enqueues an utterance or reconciled payload into the bounded outbox.
+/// In standalone direct-URL mode, only utterances are enqueued.
 pub fn PushClient.enqueue(mut c: PushClient, move item: hexstream.OutboxItem) {
+    if c.direct_mode && item is .Reconciled(_) {
+        return
+    }
     c.outbox.enqueue(move item)
 }
 
@@ -168,15 +200,21 @@ priv fn send_outbox_item(
     c: PushClient,
     item: hexstream.OutboxItem,
 ) -> hexstream.SinkOutcome needs { http.Client, std.sys.Clock } {
-    let (path, body) = match item {
-        .Utterance(u) => ("/api/bridge/utterances", hexstream.encode_utterance(u)),
-        .Reconciled(r) => ("/api/bridge/reconciled", hexstream.encode_reconciled(r)),
+    let (url, body) = if c.direct_mode {
+        match item {
+            .Utterance(u) => (c.server_url.clone(), hexstream.encode_utterance(u)),
+            .Reconciled(_) => return .Delivered,
+        }
+    } else {
+        match item {
+            .Utterance(u) => ("${c.server_url}/api/bridge/utterances", hexstream.encode_utterance(u)),
+            .Reconciled(r) => ("${c.server_url}/api/bridge/reconciled", hexstream.encode_reconciled(r)),
+        }
     }
     let key = item.idempotency_key()
     let outcome: hexstream.SinkOutcome = try {
-        let resp = post_authed_json(
-            c.server_url,
-            path,
+        let resp = post_json_request(
+            url,
             c.auth_header,
             c.token,
             body,
@@ -184,8 +222,8 @@ priv fn send_outbox_item(
             c.retry_attempts,
             c.retry_base_ms,
         )?
-        // Contract: HTTP 200 ALWAYS clears the outbox item regardless of `accepted` or `reason`.
-        if resp.status == 200u16 {
+        // Contract: HTTP 200 (and 2xx for standalone webhooks) clears the outbox item regardless of `accepted`.
+        if resp.status >= 200u16 && resp.status < 300u16 {
             hexstream.SinkOutcome.Delivered
         } else if is_retryable_status(resp.status) {
             hexstream.SinkOutcome.Retryable

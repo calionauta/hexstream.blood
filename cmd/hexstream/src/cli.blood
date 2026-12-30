@@ -18,12 +18,22 @@ pub enum CliCommand {
         config_path: Option<str>,
         state_path: Option<str>,
         data_dir: Option<str>,
+        sse_port: Option<u16>,
+        sse_token: Option<str>,
+        allow_origins: Vec<str>,
+        channel_filter: hexstream.ChannelFilter,
     },
     Push {
         config_path: Option<str>,
         state_path: Option<str>,
         data_dir: Option<str>,
         session_id: str,
+        direct_url: Option<str>,
+        token: Option<str>,
+        allow_http: bool,
+        auth_header: hexstream.AuthHeaderKind,
+        channel_filter: hexstream.ChannelFilter,
+        from_start: bool,
     },
     Serve {
         data_dir: Option<str>,
@@ -31,11 +41,15 @@ pub enum CliCommand {
         port: u16,
         token: Option<str>,
         allow_origins: Vec<str>,
+        channel_filter: hexstream.ChannelFilter,
+        from_start: bool,
     },
     Watch {
         data_dir: Option<str>,
         state_path: Option<str>,
         session_id: str,
+        channel_filter: hexstream.ChannelFilter,
+        from_start: bool,
     },
     Status {
         config_path: Option<str>,
@@ -52,7 +66,7 @@ USAGE:
 COMMANDS:
   pair     Pair this machine with a remote server using a one-time code
   run      Run paired bridge (SSE commands, 5s heartbeat, watch tailer, HTTP push)
-  push     Tail Blood Hex transcripts and push utterances/reconciled payloads
+  push     Tail Blood Hex transcripts and push utterances (paired config or <URL>)
   serve    Serve localhost SSE on 127.0.0.1:7742 with token auth & exact CORS
   watch    Stream Blood Hex transcript events as NDJSON to stdout
   status   Show Blood Hex discovery, local API health, and pairing status
@@ -66,9 +80,11 @@ COMMON OPTIONS:
 
 SUBCOMMAND OPTIONS:
   pair   --url <URL> --code <CODE> [--label <NAME>] [--allow-http] [--header bearer|x-hexstream-token]
-  push   [--session-id <ID>]
-  serve  [--port <PORT>] [--token <TOKEN>] [--allow-origin <ORIGIN>]...
-  watch  [--session-id <ID>]
+  run    [--only all|remote|local] [--sse-port <PORT>] [--sse-token <TOKEN>] [--allow-origin <ORIGIN>]...
+  push   [<URL>] [--token <TOKEN>] [--allow-http] [--header bearer|x-hexstream-token]
+         [--only all|remote|local] [--session-id <ID>] [--state-file <PATH>] [--from-start]
+  serve  [--port <PORT>] [--token <TOKEN>] [--allow-origin <ORIGIN>]... [--only all|remote|local] [--from-start]
+  watch  [--session-id <ID>] [--only all|remote|local] [--from-start]
 "
 }
 
@@ -94,6 +110,13 @@ priv fn parse_auth_header(raw: str) -> hexstream.AuthHeaderKind fails { hexstrea
     match hexstream.AuthHeaderKind.from_str(raw) {
         .Some(k) => k,
         .None => fail hexstream.ParseError.new("unsupported auth header '$raw' (expected bearer or x-hexstream-token)"),
+    }
+}
+
+priv fn parse_channel_filter(raw: str) -> hexstream.ChannelFilter fails { hexstream.ParseError } {
+    match hexstream.ChannelFilter.from_str(raw) {
+        .Ok(f) => f,
+        .Err(msg) => fail hexstream.ParseError.new(msg),
     }
 }
 
@@ -128,17 +151,25 @@ priv fn parse_run(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let config_path: Option<str> = .None
     let state_path: Option<str> = .None
     let data_dir: Option<str> = .None
+    let sse_port: Option<u16> = .None
+    let sse_token: Option<str> = .None
+    let allow_origins: Vec<str> = []
+    let channel_filter = hexstream.ChannelFilter.All
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
         match args[i] {
             "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
             "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
             "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--sse-port" => { sse_port = .Some(parse_u16_port(take_flag_value(args, i, "--sse-port")?)?); continue(i + 2u64) },
+            "--sse-token" => { sse_token = .Some(take_flag_value(args, i, "--sse-token")?); continue(i + 2u64) },
+            "--allow-origin" => { allow_origins.push(take_flag_value(args, i, "--allow-origin")?); continue(i + 2u64) },
+            "--only" => { channel_filter = parse_channel_filter(take_flag_value(args, i, "--only")?)?; continue(i + 2u64) },
             "--help" | "-h" => return .Help,
             other => fail hexstream.ParseError.new("unknown flag for run: '$other'"),
         }
     }
-    .Run { config_path, state_path, data_dir }
+    .Run { config_path, state_path, data_dir, sse_port, sse_token, allow_origins, channel_filter }
 }
 
 priv fn parse_push(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -146,18 +177,35 @@ priv fn parse_push(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let state_path: Option<str> = .None
     let data_dir: Option<str> = .None
     let session_id = ""
+    let direct_url: Option<str> = .None
+    let token: Option<str> = .None
+    let allow_http = false
+    let auth_header = hexstream.AuthHeaderKind.Bearer
+    let channel_filter = hexstream.ChannelFilter.All
+    let from_start = false
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
         match args[i] {
             "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
-            "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
+            "--state" | "--state-file" => { state_path = .Some(take_flag_value(args, i, args[i])?); continue(i + 2u64) },
             "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
             "--session-id" => { session_id = take_flag_value(args, i, "--session-id")?; continue(i + 2u64) },
+            "--token" => { token = .Some(take_flag_value(args, i, "--token")?); continue(i + 2u64) },
+            "--header" => { auth_header = parse_auth_header(take_flag_value(args, i, "--header")?)?; continue(i + 2u64) },
+            "--only" => { channel_filter = parse_channel_filter(take_flag_value(args, i, "--only")?)?; continue(i + 2u64) },
+            "--allow-http" => { allow_http = true; continue(i + 1u64) },
+            "--from-start" => { from_start = true; continue(i + 1u64) },
             "--help" | "-h" => return .Help,
-            other => fail hexstream.ParseError.new("unknown flag for push: '$other'"),
+            other => {
+                if !other.starts_with("-") && direct_url is .None {
+                    direct_url = .Some(other.clone())
+                    continue(i + 1u64)
+                }
+                fail hexstream.ParseError.new("unknown flag for push: '$other'")
+            },
         }
     }
-    .Push { config_path, state_path, data_dir, session_id }
+    .Push { config_path, state_path, data_dir, session_id, direct_url, token, allow_http, auth_header, channel_filter, from_start }
 }
 
 priv fn parse_serve(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -166,6 +214,8 @@ priv fn parse_serve(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let port = hexstream.DEFAULT_SSE_PORT
     let token: Option<str> = .None
     let allow_origins: Vec<str> = []
+    let channel_filter = hexstream.ChannelFilter.All
+    let from_start = false
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
         match args[i] {
@@ -174,28 +224,34 @@ priv fn parse_serve(args: [str]) -> CliCommand fails { hexstream.ParseError } {
             "--port" => { port = parse_u16_port(take_flag_value(args, i, "--port")?)?; continue(i + 2u64) },
             "--token" => { token = .Some(take_flag_value(args, i, "--token")?); continue(i + 2u64) },
             "--allow-origin" => { allow_origins.push(take_flag_value(args, i, "--allow-origin")?); continue(i + 2u64) },
+            "--only" => { channel_filter = parse_channel_filter(take_flag_value(args, i, "--only")?)?; continue(i + 2u64) },
+            "--from-start" => { from_start = true; continue(i + 1u64) },
             "--help" | "-h" => return .Help,
             other => fail hexstream.ParseError.new("unknown flag for serve: '$other'"),
         }
     }
-    .Serve { data_dir, state_path, port, token, allow_origins }
+    .Serve { data_dir, state_path, port, token, allow_origins, channel_filter, from_start }
 }
 
 priv fn parse_watch(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let data_dir: Option<str> = .None
     let state_path: Option<str> = .None
     let session_id = ""
+    let channel_filter = hexstream.ChannelFilter.All
+    let from_start = false
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
         match args[i] {
             "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
             "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
             "--session-id" => { session_id = take_flag_value(args, i, "--session-id")?; continue(i + 2u64) },
+            "--only" => { channel_filter = parse_channel_filter(take_flag_value(args, i, "--only")?)?; continue(i + 2u64) },
+            "--from-start" => { from_start = true; continue(i + 1u64) },
             "--help" | "-h" => return .Help,
             other => fail hexstream.ParseError.new("unknown flag for watch: '$other'"),
         }
     }
-    .Watch { data_dir, state_path, session_id }
+    .Watch { data_dir, state_path, session_id, channel_filter, from_start }
 }
 
 priv fn parse_status(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -259,14 +315,47 @@ pub fn main() -> u8 {
             },
             .Pair { url, code, label, config_path, data_dir, auth_header, allow_http } =>
                 hexstream.runtime.run_pair(url, code, label, config_path, data_dir, auth_header, allow_http),
-            .Run { config_path, state_path, data_dir } =>
-                hexstream.runtime.run_bridge(hexstream.runtime.RunOptions { config_path, state_path, data_dir }),
-            .Push { config_path, state_path, data_dir, session_id } =>
-                hexstream.runtime.run_push(hexstream.runtime.PushOptions { config_path, state_path, data_dir, session_id }),
-            .Serve { data_dir, state_path, port, token, allow_origins } =>
-                hexstream.runtime.run_serve(hexstream.runtime.ServeOptions { data_dir, state_path, port, token, allow_origins }),
-            .Watch { data_dir, state_path, session_id } =>
-                hexstream.runtime.run_watch(hexstream.runtime.WatchOptions { data_dir, state_path, session_id }),
+            .Run { config_path, state_path, data_dir, sse_port, sse_token, allow_origins, channel_filter } =>
+                hexstream.runtime.run_bridge(hexstream.runtime.RunOptions {
+                    config_path,
+                    state_path,
+                    data_dir,
+                    sse_port,
+                    sse_token,
+                    allow_origins,
+                    channel_filter,
+                }),
+            .Push { config_path, state_path, data_dir, session_id, direct_url, token, allow_http, auth_header, channel_filter, from_start } =>
+                hexstream.runtime.run_push(hexstream.runtime.PushOptions {
+                    config_path,
+                    state_path,
+                    data_dir,
+                    session_id,
+                    direct_url,
+                    token,
+                    allow_http,
+                    auth_header,
+                    channel_filter,
+                    from_start,
+                }),
+            .Serve { data_dir, state_path, port, token, allow_origins, channel_filter, from_start } =>
+                hexstream.runtime.run_serve(hexstream.runtime.ServeOptions {
+                    data_dir,
+                    state_path,
+                    port,
+                    token,
+                    allow_origins,
+                    channel_filter,
+                    from_start,
+                }),
+            .Watch { data_dir, state_path, session_id, channel_filter, from_start } =>
+                hexstream.runtime.run_watch(hexstream.runtime.WatchOptions {
+                    data_dir,
+                    state_path,
+                    session_id,
+                    channel_filter,
+                    from_start,
+                }),
             .Status { config_path, data_dir } =>
                 hexstream.runtime.run_status(config_path, data_dir),
         }

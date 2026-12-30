@@ -155,3 +155,49 @@ test "wire encoders and validators match shared contract" {
     assert extract_origin_match(.Some("http://127.0.0.1:3000.evil"), ["http://127.0.0.1:3000"]) == .None
     assert extract_origin_match(.Some("http://127.0.0.1:3000"), ["*"]) == .None
 }
+
+test "ChannelFilter validates values and filters only utterances while preserving lifecycle events" {
+    assert ChannelFilter.from_str("all") == .Ok(.All)
+    assert ChannelFilter.from_str("REMOTE") == .Ok(.Remote)
+    assert ChannelFilter.from_str("local") == .Ok(.Local)
+    assert ChannelFilter.from_str("both") is .Err(_)
+
+    let sys_chunk = parse_raw_chunk(r#"{"source":"system","start_ms":1,"end_ms":2,"text":"remote"}"#)?
+    let mic_chunk = parse_raw_chunk(r#"{"source":"microphone","start_ms":1,"end_ms":2,"text":"local"}"#)?
+    let ev_remote = SinkEvent.Utterance(build_utterance("m1", "s1", 1u64, 1u64, sys_chunk, 1000))
+    let ev_local = SinkEvent.Utterance(build_utterance("m1", "s1", 1u64, 2u64, mic_chunk, 1001))
+    let ev_started = SinkEvent.MeetingStarted { meeting_id: "m1", session_id: "s1", at_ms: 999 }
+
+    assert ChannelFilter.All.allows_event(ev_remote)
+    assert ChannelFilter.All.allows_event(ev_local)
+    assert ChannelFilter.Remote.allows_event(ev_remote)
+    assert !ChannelFilter.Remote.allows_event(ev_local)
+    assert ChannelFilter.Remote.allows_event(ev_started)
+    assert !ChannelFilter.Local.allows_event(ev_remote)
+    assert ChannelFilter.Local.allows_event(ev_local)
+    assert ChannelFilter.Local.allows_event(ev_started)
+}
+
+test "MemorySink and FanoutSink deliver events in order and combine outcomes" {
+    let chunk = parse_raw_chunk(r#"{"source":"system","start_ms":10,"end_ms":20,"text":"hi"}"#)?
+    let ev1 = SinkEvent.Utterance(build_utterance("m1", "s1", 1u64, 1u64, chunk, 1000))
+    let ev2 = SinkEvent.MeetingEnded { meeting_id: "m1", session_id: "s1", at_ms: 2000 }
+    let fan = FanoutSink.new(MemorySink.new(), MemorySink.new())
+    assert fan.emit(ev1) == .Delivered
+    assert fan.emit(ev2) == .Delivered
+    assert fan.first.len() == 2u64
+    assert fan.second.len() == 2u64
+    assert fan.first.events[0u64] == fan.second.events[0u64]
+    assert fan.first.events[1u64] == fan.second.events[1u64]
+    assert combine_sink_outcomes(.Delivered, .Retryable) == .Retryable
+    assert combine_sink_outcomes(.Retryable, .Fatal) == .Fatal
+}
+
+test "encode_heartbeat_request includes sentAtMs only when positive" {
+    let status = HexHealthStatus.default(.Dev)
+    let without = std.json.Value.parse(encode_heartbeat_request(VERSION, status))?
+    assert without.get_view("sentAtMs") is .None
+
+    let with_ts = std.json.Value.parse(encode_heartbeat_request(VERSION, status, 1_735_560_000_555))?
+    assert with_ts.get_view("sentAtMs").get()?.as_i64().get()? == 1_735_560_000_555
+}

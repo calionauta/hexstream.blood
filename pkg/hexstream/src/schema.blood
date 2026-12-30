@@ -61,6 +61,39 @@ pub fn Source.role(s: Source) -> Role {
     }
 }
 
+/// Optional utterance channel filter (`all`, `remote`, or `local`).
+@derive(Eq, Show, Copy)
+pub enum ChannelFilter {
+    All,
+    Remote,
+    Local,
+}
+
+pub fn ChannelFilter.as_str(f: ChannelFilter) -> str {
+    match f {
+        .All => "all",
+        .Remote => "remote",
+        .Local => "local",
+    }
+}
+
+pub fn ChannelFilter.from_str(raw: str) -> Result<ChannelFilter, str> {
+    match raw.lower() {
+        "all" => .Ok(.All),
+        "remote" => .Ok(.Remote),
+        "local" => .Ok(.Local),
+        other => .Err("invalid channel filter '$other' (expected all, remote, or local)"),
+    }
+}
+
+pub fn ChannelFilter.allows_role(f: ChannelFilter, role: Role) -> bool {
+    match f {
+        .All => true,
+        .Remote => role == .Remote,
+        .Local => role == .Local,
+    }
+}
+
 /// Desired or reported capture mode for the bridge.
 @derive(Eq, Show, Copy)
 pub enum CaptureMode {

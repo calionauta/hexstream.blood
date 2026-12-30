@@ -86,10 +86,18 @@ pub fn encode_pair_request(req: PairRequest) -> str {
 }
 
 /// Encodes `POST /api/bridge/heartbeat` request JSON.
-pub fn encode_heartbeat_request(bridge_version: str, status: HexHealthStatus) -> str {
+/// When `sent_at_ms > 0`, includes `"sentAtMs"` so receivers can compensate for clock skew.
+pub fn encode_heartbeat_request(
+    bridge_version: str,
+    status: HexHealthStatus,
+    sent_at_ms: i64 = 0,
+) -> str {
     let ob = std.json.object()
     push_health_fields(mut ob, bridge_version, status)
     ob.push("lastCommandId", .Str { value: status.last_command_id.clone() })
+    if sent_at_ms > 0 {
+        ob.push("sentAtMs", std.json.Value.from_i64(sent_at_ms))
+    }
     ob.finish().encode()
 }
 

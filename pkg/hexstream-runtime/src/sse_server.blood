@@ -11,6 +11,7 @@ pub shareable service SseServerState {
     fn verify_token(candidate: str) -> bool
     fn match_origin(origin: Option<str>) -> Option<str>
     fn health_json() -> str
+    fn update_health(h: hexstream.HexHealthStatus) -> bool
 }
 
 priv fn new_health_mutex(h: hexstream.HexHealthStatus) -> std.sync.Mutex<hexstream.HexHealthStatus> {
@@ -38,6 +39,39 @@ pub layer SseServerState.Live(
             hexstream.encode_health_event(hexstream.VERSION, h)
         })
     }
+    fn update_health(next: hexstream.HexHealthStatus) -> bool {
+        health_store.with(|mut cur: hexstream.HexHealthStatus| -> bool {
+            if cur == next {
+                return false
+            }
+            cur = next.clone()
+            true
+        })
+    }
+}
+
+/// No-op `SseServerState` layer used when `hexstream run` runs without `--sse-port`.
+pub layer SseServerState.None: SseServerState {
+    fn verify_token(_candidate: str) -> bool { false }
+    fn match_origin(_origin: Option<str>) -> Option<str> { .None }
+    fn health_json() -> str { "" }
+    fn update_health(_next: hexstream.HexHealthStatus) -> bool { false }
+}
+
+/// Probes Blood Hex health (+ capabilities when reachable) and broadcasts `event: health` on change.
+pub fn probe_and_sync_health(
+    mut local_api: LocalApiClient,
+    capture_mode: hexstream.CaptureMode,
+    last_command_id: str,
+) -> hexstream.HexHealthStatus needs { http.Client, std.sys.Fs, SseServerState, http.SseHub } {
+    let health = local_api.probe_health_only(capture_mode, last_command_id)
+    if health.hex_running && health.model_name.len() == 0u64 {
+        local_api.fetch_capabilities(mut health)
+    }
+    if SseServerState.update_health(health) {
+        let _ = publish_sse_event(.Health(health.clone()))
+    }
+    health
 }
 
 priv fn extract_sse_token(req: http.Request) -> str {

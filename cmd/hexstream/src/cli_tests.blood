@@ -38,5 +38,52 @@ test "parse_args handles all subcommands flags and validation errors" {
     assert (try parse_args(["pair", "--url", "https://example.com"])) is .Err(_)
     assert (try parse_args(["serve", "--port", "0"])) is .Err(_)
     assert (try parse_args(["serve", "--port", "notanumber"])) is .Err(_)
+    assert (try parse_args(["watch", "--only", "invalid"])) is .Err(_)
     assert (try parse_args(["unknown"])) is .Err(_)
+}
+
+test "parse_args supports --only standalone push url run sse fan-out and --from-start" {
+    let run_cmd = parse_args([
+        "run",
+        "--sse-port", "7755",
+        "--sse-token", "tok_sse",
+        "--allow-origin", "http://127.0.0.1:3000",
+        "--only", "remote",
+    ])?
+    assert run_cmd is .Run {
+        sse_port: .Some(7755u16),
+        sse_token: .Some("tok_sse"),
+        channel_filter: .Remote,
+        ..
+    }
+    if run_cmd is .Run { allow_origins, .. } {
+        assert allow_origins.len() == 1u64
+        assert allow_origins[0u64] == "http://127.0.0.1:3000"
+    }
+
+    let push_cmd = parse_args([
+        "push",
+        "https://hooks.example.com/in",
+        "--token", "tok_p",
+        "--header", "x-hexstream-token",
+        "--allow-http",
+        "--only", "local",
+        "--session-id", "ses_42",
+        "--state-file", "/tmp/custom-state.json",
+        "--from-start",
+    ])?
+    assert push_cmd is .Push {
+        direct_url: .Some("https://hooks.example.com/in"),
+        token: .Some("tok_p"),
+        auth_header: .XHexstreamToken,
+        allow_http: true,
+        channel_filter: .Local,
+        session_id: "ses_42",
+        state_path: .Some("/tmp/custom-state.json"),
+        from_start: true,
+        ..
+    }
+
+    let watch_cmd = parse_args(["watch", "--only", "remote", "--from-start"])?
+    assert watch_cmd is .Watch { channel_filter: .Remote, from_start: true, .. }
 }
