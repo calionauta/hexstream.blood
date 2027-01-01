@@ -266,7 +266,7 @@ test "parse_meetings_status parses blood-hex result strings and preserves struct
 
 test "parse_manifest falls back to created_at_ms and tolerates echo_suppressed_utterances" {
     let real = parse_manifest(
-        r#"{"schema_version":1,"id":"1798643677755","title":"DesdobraSmoke","status":"complete","created_at_ms":1798643677755,"created_tz_offset_secs":0,"ended_at_ms":1798643691723,"duration_ms":13968,"echo_suppressed_utterances":0}"#,
+        r#"{"schema_version":1,"id":"1798643677755","title":"BridgeSmoke","status":"complete","created_at_ms":1798643677755,"created_tz_offset_secs":0,"ended_at_ms":1798643691723,"duration_ms":13968,"echo_suppressed_utterances":0}"#,
         "fallback_id",
     )?
     assert real.id == "1798643677755"
@@ -284,9 +284,9 @@ test "parse_manifest falls back to created_at_ms and tolerates echo_suppressed_u
 }
 
 test "encode_meetings_start_request and encode_meetings_stop_request match blood-hex args contract" {
-    let clean = std.json.Value.parse(encode_meetings_start_request("  Desdobra\u{07}\n\tSmoke\u{7f}  "))?
+    let clean = std.json.Value.parse(encode_meetings_start_request("  Bridge\u{07}\n\tSmoke\u{7f}  "))?
     assert clean.get_view("command").get()?.as_str().get()? == "meetings.start"
-    assert clean.get_view("args").get()?.get_view("title").get()?.as_str().get()? == "DesdobraSmoke"
+    assert clean.get_view("args").get()?.get_view("title").get()?.as_str().get()? == "BridgeSmoke"
 
     let blank = std.json.Value.parse(encode_meetings_start_request("  \n\t\u{1b}  "))?
     assert blank.get_view("args").get()?.get_view("title").get()?.as_str().get()? == "hexstream"

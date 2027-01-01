@@ -206,7 +206,7 @@ pub fn extract_release_binaries(
 }
 
 /// Downloads, checksum-verifies, extracts, and atomically installs a release beside `target_cli_path`.
-/// Refuses Homebrew/Nix/system paths.
+/// Refuses Homebrew/Nix/system paths, and updates sibling `hexstream-tray` only when it already exists.
 pub fn apply_release_update(
     info: hexstream.ReleaseInfo,
     target_cli_path: str,
@@ -233,12 +233,15 @@ pub fn apply_release_update(
     }
     if tray_opt is .Some(tray_bytes) {
         if parent_dir(resolved_cli) is .Some(dir) {
-            let tray_path = resolve_symlinks(join_path(dir, "hexstream-tray"))
-            if hexstream.detect_managed_install_reason(tray_path) is .Some(reason) {
-                return .Err("cannot self-update hexstream-tray: $reason")
-            }
-            if (try write_atomic_mode(tray_path, tray_bytes.view_of(), 0o755u32, false)) is .Err(err) {
-                return .Err("failed installing $tray_path: ${err.kind}")
+            let raw_tray_path = join_path(dir, "hexstream-tray")
+            if file_exists(raw_tray_path) {
+                let tray_path = resolve_symlinks(raw_tray_path)
+                if hexstream.detect_managed_install_reason(tray_path) is .Some(reason) {
+                    return .Err("cannot self-update hexstream-tray: $reason")
+                }
+                if (try write_atomic_mode(tray_path, tray_bytes.view_of(), 0o755u32, false)) is .Err(err) {
+                    return .Err("failed installing $tray_path: ${err.kind}")
+                }
             }
         }
     }
