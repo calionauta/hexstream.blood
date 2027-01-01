@@ -454,5 +454,29 @@ test "build_service_spec selects sibling hexstream-tray on macOS unless headless
         let linux_spec = build_service_spec(opts, cli_p, "", .None, .Linux)
         assert !linux_spec.is_tray
         assert linux_spec.args[0u64] == "run"
+
+        let arch_opts = ServiceOptions {
+            action: .Install,
+            channel_filter: .Remote,
+            headless: true,
+            archive: hexstream.ArchiveOverrides {
+                dir: .Some("/tmp/svc-archive"),
+                format: .Some(.Both),
+                template: .Some("{date}_{session}"),
+                ignore_prefixes: ["txtest_", "demo_"],
+                channels: .Some(.All),
+            },
+        }
+        let arch_spec = build_service_spec(arch_opts, cli_p, "", .None, .Linux)
+        assert arch_spec.args == [
+            "run",
+            "--only", "remote",
+            "--archive-dir", "/tmp/svc-archive",
+            "--archive-format", "both",
+            "--archive-template", "{date}_{session}",
+            "--archive-ignore-prefix", "txtest_",
+            "--archive-ignore-prefix", "demo_",
+            "--archive-channels", "all",
+        ]
     }
 }

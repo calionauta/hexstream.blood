@@ -911,6 +911,27 @@ test "BridgeController.apply_heartbeat_response reconciles stale active mode on 
             assert !st.saw_meetings_stop
             assert st.open_bodies == 0u64
         })
+
+        // 4. Non-ok heartbeat error body must NOT reconcile Active back to Standby or stop capture.
+        let err_hb_state = std.sync.Shared.new_mutex(MockHexState.new("ready", "m"))
+        defer std.sync.Shared.release_mutex(move err_hb_state)
+        provide { MockBloodHexClient(err_hb_state) } {
+            let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
+            let ctrl = BridgeController.new()
+            let start_cmd = hexstream.parse_bridge_command(
+                "capture.start",
+                r#"{"commandId":"cmd_start_err","type":"capture.start","sessionId":"ses_1","sourceEpoch":1}"#,
+            )?
+            assert ctrl.apply_command(start_cmd, mut client)
+            let hb_not_ok = hexstream.parse_heartbeat_response(r#"{"ok":false,"commands":[]}"#)?
+            ctrl.apply_heartbeat_response(hb_not_ok, mut client)
+            assert ctrl.capture_mode == .Active
+            assert client.started_by_bridge
+        }
+        err_hb_state.with_mutex(|mut st: MockHexState| {
+            assert !st.saw_meetings_stop
+            assert st.open_bodies == 0u64
+        })
     }
 }
 
@@ -1052,6 +1073,29 @@ test "TranscriptArchiver stays off by default and appends incrementally in md, n
             assert meta_val.get_view("sessionId").get()?.as_str().get()? == "ses_live"
             assert std.json.Value.parse(nd_lines[1u64])?.get_view("text").get()?.as_str().get()? == "First line"
             assert std.json.Value.parse(nd_lines[2u64])?.get_view("text").get()?.as_str().get()? == "Second line"
+
+            // 3. Simulated restart against existing {date}_{session} files appends without duplicating headers.
+            let restart_cfg = hexstream.ArchiveConfig {
+                enabled: true,
+                dir: "~/archives",
+                format: .Both,
+                template: "{date}_{session}",
+                ignore_prefixes: [],
+                channels: .None,
+            }
+            let r1 = TranscriptArchiver.from_config(.Some(restart_cfg.clone()), hexstream.ArchiveOverrides { channels: .Some(.All) }, .Remote, .None)?
+            assert r1.record_utterance(make_test_utterance("ses_restart", "mtg_r", .System, 1_000u64, 1u64, "One", 1_798_761_600_000, true), "parakeet-v3") == .Ok(true)
+            assert r1.record_utterance(make_test_utterance("ses_restart", "mtg_r", .Microphone, 2_000u64, 2u64, "Two", 1_798_761_601_000, true), "parakeet-v3") == .Ok(true)
+            let r2 = TranscriptArchiver.from_config(.Some(restart_cfg), hexstream.ArchiveOverrides { channels: .Some(.All) }, .Remote, .None)?
+            assert r2.record_utterance(make_test_utterance("ses_restart", "mtg_r", .System, 3_000u64, 3u64, "Three", 1_798_761_602_000, true), "parakeet-v3") == .Ok(true)
+
+            let r_md = std.sys.Fs.read_text(join_path(home_dir, "archives/2027-01-01_ses_restart.md"))?
+            assert r_md.split("sessionId:").len() == 2u64
+            assert r_md.contains("One") && r_md.contains("Two") && r_md.contains("Three")
+            let r_nd = std.sys.Fs.read_text(join_path(home_dir, "archives/2027-01-01_ses_restart.ndjson"))?.trim().lines()
+            assert r_nd.len() == 4u64
+            assert std.json.Value.parse(r_nd[0u64])?.get_view("type").get()?.as_str().get()? == "session.meta"
+            assert std.json.Value.parse(r_nd[3u64])?.get_view("text").get()?.as_str().get()? == "Three"
         }
     }
 }
@@ -1092,7 +1136,18 @@ test "TranscriptArchiver honors ignorePrefixes, channel filters, md/ndjson modes
         assert !file_exists(join_path(arch_dir, "loc_1.md"))
         assert file_exists(join_path(arch_dir, "loc_1.ndjson"))
 
-        // 3. Traversal sessionId stays strictly inside arch_dir; traversal template is rejected.
+        // 3. Explicit CLI override channels=.All overrides inherited --only remote.
+        let a_all_ov = TranscriptArchiver.from_config(
+            .Some(hexstream.ArchiveConfig { enabled: true, dir: arch_dir.clone(), format: .Ndjson, template: "{session}", channels: .None }),
+            hexstream.ArchiveOverrides { channels: .Some(.All) },
+            .Remote,
+            .None,
+        )?
+        assert a_all_ov.record_utterance(make_test_utterance("ov_all", "m2b", .System, 0u64, 1u64, "rem", 1_798_761_600_000, true), "m") == .Ok(true)
+        assert a_all_ov.record_utterance(make_test_utterance("ov_all", "m2b", .Microphone, 1_000u64, 2u64, "loc", 1_798_761_601_000, true), "m") == .Ok(true)
+        assert std.sys.Fs.read_text(join_path(arch_dir, "ov_all.ndjson"))?.trim().lines().len() == 3u64
+
+        // 4. Traversal sessionId stays strictly inside arch_dir; traversal template is rejected.
         assert a_loc.record_utterance(make_test_utterance("../../escape", "m3", .Microphone, 0u64, 1u64, "safe", 1_798_761_600_000, true), "m") == .Ok(true)
         assert !file_exists(tmp.join("escape.ndjson")?)
         assert file_exists(join_path(arch_dir, "escape.ndjson"))
@@ -1103,7 +1158,7 @@ test "TranscriptArchiver honors ignorePrefixes, channel filters, md/ndjson modes
             .None,
         )) is .Err(_)
 
-        // 4. Pre-existing symlink target is refused without modifying the symlink destination.
+        // 5. Pre-existing symlink target is refused without modifying the symlink destination.
         let victim = tmp.join("victim.ndjson")?
         std.sys.Fs.write(victim, std.bytes.of_str("untouched"))?
         let link_path = join_path(arch_dir, "sym_ses.ndjson")

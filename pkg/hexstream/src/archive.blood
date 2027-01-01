@@ -236,9 +236,13 @@ pub fn decode_archive_config_value(v: view std.json.Value) -> ArchiveConfig fail
         fail ParseError.new("config field 'archive' must be an object")
     }
     let enabled = match v.get_view("enabled") {
-        .Some(f) => match f.as_bool() {
-            .Some(b) => b,
-            .None => fail ParseError.new("archive.enabled must be a boolean"),
+        .Some(f) => if f is .Null {
+            false
+        } else {
+            match f.as_bool() {
+                .Some(b) => b,
+                .None => fail ParseError.new("archive.enabled must be a boolean"),
+            }
         },
         .None => false,
     }
@@ -420,7 +424,7 @@ pub fn resolve_archive_file_path(
     stem: str,
     ext: str,
 ) -> str fails { ParseError } {
-    if base_dir.len() == 0u64 || std.text.find_byte_from(base_dir, 0u64, |b: u8| b == 0u8) is .Some(_) {
+    if base_dir.len() == 0u64 || has_ctrl_byte(base_dir) {
         fail ParseError.new("invalid archive base directory")
     }
     if ext != "md" && ext != "ndjson" {

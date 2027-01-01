@@ -460,6 +460,11 @@ test "ArchiveFormat and archive config JSON codec validate fields and round-trip
     assert (try decode_archive_config_value(std.json.Value.parse(r#"{"template":"../escape"}"#)?)) is .Err(_)
     assert (try decode_archive_config_value(std.json.Value.parse(r#"{"ignorePrefixes":"not-array"}"#)?)) is .Err(_)
     assert (try decode_archive_config_value(std.json.Value.parse(r#"{"ignorePrefixes":[42]}"#)?)) is .Err(_)
+
+    let all_null = decode_archive_config_value(std.json.Value.parse(
+        r#"{"enabled":null,"dir":null,"format":null,"template":null,"ignorePrefixes":null,"channels":null}"#,
+    )?)?
+    assert all_null == no_ch
 }
 
 test "resolve_archive_config handles default OFF, CLI overrides, and inherited channel filter" {
@@ -551,6 +556,7 @@ test "archive UTC formatting, sanitization, path traversal guards, and prefix ig
     assert (try resolve_archive_file_path("/tmp/arch", "a\\b", "md")) is .Err(_)
     assert (try resolve_archive_file_path("/tmp/arch", ".dot", "md")) is .Err(_)
     assert (try resolve_archive_file_path("/tmp/arch", "ok", "txt")) is .Err(_)
+    assert (try resolve_archive_file_path("/tmp/bad\ndir", "ok", "md")) is .Err(_)
 
     assert should_ignore_session("txtest_123", ["txtest_", "demo_", ""])
     assert should_ignore_session("demo_abc", ["txtest_", "demo_"])

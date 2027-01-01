@@ -339,5 +339,14 @@ test "draw_popover scales height and passes strict layout and contrast checks wh
     s_on.popover_open = true
     assert popover_height(s_on) == PANEL_BASE_H + 24.0
     assert_popover_layout_clean(s_on, false)
+
+    // Worst-case stacked popover: archive row + outbox row + update banner + long error notice.
+    let s_max = TrayState.new(base_live, true)
+    s_max.popover_open = true
+    s_max.live.outbox_len = 3u64
+    s_max.live.last_heartbeat_err = "connection timed out waiting for TLS response from upstream server"
+    let info = sample_release_info()
+    s_max.update_state = .Available { version: info.version.clone(), info }
+    assert_popover_layout_clean(s_max, true)
 }
 
