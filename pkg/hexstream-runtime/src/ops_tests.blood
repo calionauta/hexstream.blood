@@ -1,0 +1,443 @@
+namespace hexstream.runtime
+
+test "HexTailer returns false for missing meetings dir debounces state flushes and prunes completed decoders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-opt")?
+        defer tmp.close_quiet()
+        let missing_dir = tmp.join("does-not-exist")?
+        let state_path = tmp.join("state.json")?
+        let missing_tailer = HexTailer.new(missing_dir, state_path)
+        let evs: Vec<hexstream.SinkEvent> = []
+        assert !missing_tailer.poll_batch_checked(10u64, "", 0u64, mut evs)
+        missing_tailer.close()
+
+        let meetings_dir = tmp.join("meetings")?
+        let m1_dir = join_path(meetings_dir, "m1")
+        std.sys.Fs.make_dir_all(m1_dir)?
+        std.sys.Fs.write(
+            join_path(m1_dir, ROLLING_FILENAME),
+            std.bytes.of_str("{\"source\":\"system\",\"start_ms\":0,\"end_ms\":100,\"text\":\"hi\"}\n"),
+        )?
+        let tailer = HexTailer.new(meetings_dir, state_path)
+        defer tailer.close()
+        tailer.flush_debounce_ms = 3_000
+        let batch: Vec<hexstream.SinkEvent> = []
+        tailer.process_path(join_path(m1_dir, ROLLING_FILENAME), "s1", 1u64, mut batch)
+        assert tailer.dirty
+        tailer.maybe_flush_state(10_000, false)
+        assert !tailer.dirty
+        let first_bytes = std.sys.Fs.read_text(state_path)?
+        assert first_bytes.contains("\"m1\"")
+
+        // Second write within debounce window stays dirty in memory without rewriting state.json.
+        std.sys.Fs.write(
+            join_path(m1_dir, ROLLING_FILENAME),
+            std.bytes.of_str("{\"source\":\"system\",\"start_ms\":0,\"end_ms\":100,\"text\":\"hi\"}\n{\"source\":\"system\",\"start_ms\":101,\"end_ms\":200,\"text\":\"two\"}\n"),
+        )?
+        tailer.process_path(join_path(m1_dir, ROLLING_FILENAME), "s1", 1u64, mut batch)
+        assert tailer.dirty
+        tailer.maybe_flush_state(11_000, false)
+        assert tailer.dirty
+        let still_first = std.sys.Fs.read_text(state_path)?
+        assert still_first == first_bytes
+
+        // Completing meeting prunes decoder buffer and force-flushes state.
+        std.sys.Fs.write(
+            join_path(m1_dir, MANIFEST_FILENAME),
+            std.bytes.of_str(r#"{"id":"m1","status":"complete","created_at_ms":1000}"#),
+        )?
+        tailer.process_path(join_path(m1_dir, MANIFEST_FILENAME), "s1", 1u64, mut batch)
+        assert tailer.decoders.len() == 0u64
+        tailer.maybe_flush_state(11_500, true)
+        assert !tailer.dirty
+    }
+}
+
+priv struct CountingApiState {
+    health_calls: u64 = 0u64,
+    cap_calls: u64 = 0u64,
+    fail_health: bool = false,
+    open_bodies: u64 = 0u64,
+    bodies: Vec<str> = [],
+}
+
+priv layer CountingApiClient(
+    shared: std.sync.Shared<std.sync.Mutex<CountingApiState>>,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let fail_now = shared.with_mutex(|mut st: CountingApiState| -> bool {
+            if req.url.ends_with("/health") {
+                st.health_calls = st.health_calls + 1u64
+                return st.fail_health
+            }
+            if req.url.ends_with("/capabilities") {
+                st.cap_calls = st.cap_calls + 1u64
+            }
+            false
+        })
+        if fail_now {
+            fail http.ClientError.Request {
+                method: req.method,
+                url: req.url.clone(),
+                kind: .Connect { detail: "refused" },
+            }
+        }
+        let body = if req.url.ends_with("/health") {
+            r#"{"ok":true,"version":6}"#
+        } else if req.url.ends_with("/capabilities") {
+            r#"{"audioTracks":"mic+system"}"#
+        } else {
+            r#"{"ok":true}"#
+        }
+        let slot = shared.with_mutex(|mut st: CountingApiState| -> u32 {
+            let idx = st.bodies.len().to_u32()
+            st.bodies.push(body)
+            st.open_bodies = st.open_bodies + 1u64
+            idx
+        })
+        http.OpenedResponse.new(200u16, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot, 0u32))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _gen)) = http.BodyHandle.parts(cap, handle) else {
+            return http.ClientBodyChunk { data: [], done: true }
+        }
+        let body = shared.with_mutex(|mut st: CountingApiState| -> str {
+            let idx = slot.to_u64()
+            let out = st.bodies[idx].clone()
+            st.bodies[idx] = ""
+            out
+        })
+        http.ClientBodyChunk { data: std.bytes.of_str(body), done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.unpack(cap, move handle) is .Some(_) {
+            shared.with_mutex(|mut st: CountingApiState| {
+                st.open_bodies = st.open_bodies - 1u64
+            })
+        }
+    }
+    fn execute_all(
+        _reqs: [http.ClientRequest],
+        _max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        []
+    }
+}
+
+test "LocalApiClient skips duplicate retry on unchanged local-api.json and caches capabilities" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-cache")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        std.sys.Fs.write(
+            join_path(data_dir, "local-api.json"),
+            std.bytes.of_str(r#"{"version":6,"port":48001,"pid":77,"token":"tok_same"}"#),
+        )?
+        let info = hexstream.LocalApiInfo {
+            version: 6u32,
+            port: 48001u16,
+            pid: 77u64,
+            token: std.Redacted.new("tok_same"),
+        }
+        let state = std.sync.Shared.new_mutex(CountingApiState { fail_health: true })
+        defer std.sync.Shared.release_mutex(move state)
+        provide { CountingApiClient(state) } {
+            let client = LocalApiClient.new(data_dir, .Dev, .Some(info))
+            let dead = client.probe_health_only(.Standby, "")
+            assert !dead.hex_running
+            let calls_after_dead = std.sync.Shared.with_mutex(state, |mut st: CountingApiState| st.health_calls)
+            assert calls_after_dead == 1u64
+
+            std.sync.Shared.with_mutex(state, |mut st: CountingApiState| { st.fail_health = false })
+            let h = client.probe_health_only(.Standby, "")
+            assert h.hex_running
+            client.fetch_capabilities(mut h)
+            client.fetch_capabilities(mut h)
+            let (cap_calls, open_b) = std.sync.Shared.with_mutex(state, |mut st: CountingApiState| (st.cap_calls, st.open_bodies))
+            assert cap_calls == 1u64
+            assert open_b == 0u64
+        }
+    }
+}
+
+test "InstanceLock enforces single instance and releases cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-lock")?
+        defer tmp.close_quiet()
+        let lock_path = tmp.join("bridge.lock")?
+        let ok_first = false
+        let mode_ok = false
+        let dup_blocked = false
+        match InstanceLock.try_acquire(lock_path) {
+            .Ok(.Some(first)) => {
+                mode_ok = match try std.sys.Fs.stat(lock_path) {
+                    .Ok(st) => (st.mode & 0o077u16) == 0u16,
+                    .Err(_) => false,
+                }
+                dup_blocked = match InstanceLock.try_acquire(lock_path) {
+                    .Ok(.None) => true,
+                    .Ok(.Some(dup)) => {
+                        dup.release()
+                        false
+                    },
+                    .Err(_) => false,
+                }
+                first.release()
+                ok_first = true
+            },
+            .Ok(.None) => assert false,
+            .Err(_) => assert false,
+        }
+        assert ok_first
+        assert mode_ok
+        assert dup_blocked
+        match InstanceLock.try_acquire(lock_path) {
+            .Ok(.Some(third)) => third.release(),
+            .Ok(.None) => assert false,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv layer RecordingObserver(
+    shows: std.sync.Shared<std.sync.Atomic<u64>>,
+): BridgeObserver {
+    fn on_state_changed(_state: hexstream.BridgeLiveState) {}
+    fn on_show_requested() {
+        std.sync.Shared.with(shows, |flag| { let _ = flag.fetch_add(1u64, .SeqCst) })
+    }
+}
+
+test "ControlSocketServer serves status and show over mode 0600 unix socket" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new_in("/tmp", "hs")?
+        defer tmp.close_quiet()
+        let sock_path = tmp.join("c.sock")?
+        let snap = hexstream.BridgeLiveState.empty("tray", 9001u64)
+        snap.bridge_running = true
+        snap.connected = true
+        snap.channel_filter = .Remote
+        let live_box = std.sync.Shared.new_mutex(snap)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let ready_ch = std.sync.Channel.new<str>(1u64)
+        let shows = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move shows)
+        defer std.sync.Channel.release(move ready_ch)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_mutex(move live_box)
+
+        let bind_err = "no response"
+        let mode_ok = false
+        let got_opt: Option<hexstream.BridgeLiveState> = .None
+        let poked = false
+        provide { RecordingObserver(shows) } {
+            scope {
+                let server_task = fork {
+                    let ready_tx = ready_ch.sink()
+                    match ControlSocketServer.bind(sock_path) {
+                        .Ok(srv) => {
+                            let _ = ready_tx.try_send("")
+                            std.sync.Sink.release(move ready_tx)
+                            run_control_socket_loop(move srv, stop_flag.share(), live_box.share())
+                        },
+                        .Err(err) => {
+                            let _ = ready_tx.try_send(err)
+                            std.sync.Sink.release(move ready_tx)
+                        },
+                    }
+                }
+                if (try ready_ch.recv()) is .Ok(err) {
+                    bind_err = err
+                }
+                if (try std.sys.Fs.stat(sock_path)) is .Ok(st) {
+                    mode_ok = (st.mode & 0o077u16) == 0u16
+                }
+                got_opt = query_live_bridge_status(sock_path)
+                poked = poke_running_tray_show(sock_path)
+                std.sync.Shared.with(stop_flag, |flag| flag.store(true, .Release))
+                wake_control_socket(sock_path)
+                server_task.join_ok()
+            }
+        }
+        if bind_err.len() > 0u64 {
+            std.sys.Stdio.eprintln("ControlSocketServer.bind failed ($sock_path): $bind_err")
+        }
+        assert bind_err.len() == 0u64
+        assert mode_ok
+        let got = got_opt.get()?
+        assert got.bridge_running
+        assert got.mode == "tray"
+        assert got.pid == 9001u64
+        assert got.channel_filter == .Remote
+        assert poked
+        assert std.sync.Shared.with(shows, |flag| flag.load(.Acquire)) == 1u64
+    }
+}
+
+priv fn make_test_release_tar_gz(cli_bytes: [u8], tray_opt: Option<[u8]>) -> Vec<u8> {
+    let raw_tar: Vec<u8> = []
+    let w = tar.Writer.new()
+    let _ = try w.write_entry(tar.Header.file("hexstream", cli_bytes.len()), cli_bytes, mut raw_tar)
+    if tray_opt is .Some(tb) {
+        let _ = try w.write_entry(tar.Header.file("hexstream-tray", tb.len()), tb, mut raw_tar)
+    }
+    let _ = try w.finish(mut raw_tar)
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
+priv struct StubReleaseState {
+    open_bodies: u64 = 0u64,
+    payloads: Vec<Vec<u8>> = [],
+}
+
+priv layer StubReleaseBytesClient(
+    sums_text: str,
+    tarball_bytes: Vec<u8>,
+    meta_json: str,
+    shared: std.sync.Shared<std.sync.Mutex<StubReleaseState>>,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, data): (u16, Vec<u8>) = if req.url.ends_with("/releases/latest") {
+            (200u16, std.bytes.of_str(meta_json))
+        } else if req.url.ends_with("/SHA256SUMS.txt") {
+            (200u16, std.bytes.of_str(sums_text))
+        } else if req.url.ends_with(".tar.gz") {
+            (200u16, tarball_bytes.clone())
+        } else {
+            (404u16, std.bytes.of_str("not found"))
+        }
+        let slot = shared.with_mutex(|mut st: StubReleaseState| -> u32 {
+            let idx = st.payloads.len().to_u32()
+            st.payloads.push(data)
+            st.open_bodies = st.open_bodies + 1u64
+            idx
+        })
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot, 0u32))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _gen)) = http.BodyHandle.parts(cap, handle) else {
+            return http.ClientBodyChunk { data: [], done: true }
+        }
+        let out = shared.with_mutex(|mut st: StubReleaseState| -> Vec<u8> {
+            let idx = slot.to_u64()
+            std.mem.take(mut st.payloads[idx])
+        })
+        http.ClientBodyChunk { data: out, done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.unpack(cap, move handle) is .Some(_) {
+            shared.with_mutex(|mut st: StubReleaseState| {
+                st.open_bodies = st.open_bodies - 1u64
+            })
+        }
+    }
+    fn execute_all(
+        _reqs: [http.ClientRequest],
+        _max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        []
+    }
+}
+
+test "updater checks semver verifies sha256 extracts tar.gz rejects traversal and swaps atomically via symlink" {
+    assert is_newer_version("0.2.0", "0.2.1") == .Ok(true)
+    assert is_newer_version("0.2.0", "0.2.0") == .Ok(false)
+    assert is_newer_version("0.3.0", "0.2.9") == .Ok(false)
+
+    let cli_payload = std.bytes.of_str("#!/bin/sh\necho hexstream 0.2.1\n")
+    let tray_payload = std.bytes.of_str("#!/bin/sh\necho hexstream-tray 0.2.1\n")
+    let archive = make_test_release_tar_gz(cli_payload.view_of(), .Some(tray_payload.view_of()))
+    let good_sha = std.enc.hex_str(std.crypto.sha256(archive.view_of())).lower()
+    assert verify_sha256_hex(archive.view_of(), good_sha)
+    assert !verify_sha256_hex(archive.view_of(), "0000000000000000000000000000000000000000000000000000000000000000")
+
+    // Verify path traversal entry is ignored/rejected.
+    let bad_tar: Vec<u8> = []
+    let bw = tar.Writer.new()
+    let _ = try bw.write_entry(tar.Header.file("../evil", 4u64), std.bytes.of_str("nope"), mut bad_tar)
+    let _ = try bw.finish(mut bad_tar)
+    let bad_gz = std.compress.gzip.compress(bad_tar.view_of())
+    assert extract_release_binaries(bad_gz.view_of()) is .Err(_)
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-upd")?
+        defer tmp.close_quiet()
+        let real_dir = tmp.join("real")?
+        std.sys.Fs.make_dir_all(real_dir)?
+        let real_cli = join_path(real_dir, "hexstream")
+        let link_cli = tmp.join("hexstream-link")?
+        std.sys.Fs.write(real_cli, std.bytes.of_str("old"))?
+        std.sys.Fs.symlink(real_cli, link_cli)?
+
+        let meta = r#"{"tag_name":"v0.2.1","html_url":"https://example.com/r","assets":[{"name":"hexstream-x86_64-unknown-linux-gnu.tar.gz","browser_download_url":"https://example.com/hexstream-x86_64-unknown-linux-gnu.tar.gz"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.com/SHA256SUMS.txt"}]}"#
+        let good_sums = "$good_sha  hexstream-x86_64-unknown-linux-gnu.tar.gz\n"
+        let bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  hexstream-x86_64-unknown-linux-gnu.tar.gz\n"
+
+        let bad_state = std.sync.Shared.new_mutex(StubReleaseState {})
+        defer std.sync.Shared.release_mutex(move bad_state)
+        provide { StubReleaseBytesClient(bad_sums, archive.clone(), meta, bad_state) } {
+            let .Ok(chk) = fetch_latest_release("https://api.github.com", .LinuxX86_64) else {
+                assert false
+                return
+            }
+            assert chk.update_available
+            assert apply_release_update(chk.latest, link_cli) is .Err(_)
+            assert std.sys.Fs.read_text(real_cli)? == "old"
+        }
+        assert std.sync.Shared.with_mutex(bad_state, |mut st: StubReleaseState| st.open_bodies) == 0u64
+
+        let good_state = std.sync.Shared.new_mutex(StubReleaseState {})
+        defer std.sync.Shared.release_mutex(move good_state)
+        provide { StubReleaseBytesClient(good_sums, archive, meta, good_state) } {
+            let .Ok(chk) = fetch_latest_release("https://api.github.com", .LinuxX86_64) else {
+                assert false
+                return
+            }
+            assert apply_release_update(chk.latest, link_cli) is .Ok(())
+            assert std.sys.Fs.read_text(real_cli)? == "#!/bin/sh\necho hexstream 0.2.1\n"
+            assert std.sys.Fs.read_text(join_path(real_dir, "hexstream-tray"))? == "#!/bin/sh\necho hexstream-tray 0.2.1\n"
+            let st = std.sys.Fs.stat(real_cli)?
+            assert (st.mode & 0o111u16) == 0o111u16
+            assert apply_release_update(chk.latest, "/opt/homebrew/Cellar/hexstream/0.2.0/bin/hexstream") is .Err(_)
+        }
+        assert std.sync.Shared.with_mutex(good_state, |mut st: StubReleaseState| st.open_bodies) == 0u64
+    }
+}
+
+test "build_service_spec selects sibling hexstream-tray on macOS unless headless" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-svc")?
+        defer tmp.close_quiet()
+        let bin_dir = tmp.join("bin")?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let cli_p = join_path(bin_dir, "hexstream")
+        let tray_p = join_path(bin_dir, "hexstream-tray")
+        std.sys.Fs.write(cli_p, std.bytes.of_str("cli"))?
+        std.sys.Fs.write(tray_p, std.bytes.of_str("tray"))?
+
+        let opts = ServiceOptions { action: .Install, channel_filter: .Remote, headless: false }
+        let mac_tray = build_service_spec(opts, cli_p, "/tmp/hexstream.log", .Some("/usr/bin"), .MacOs)
+        assert mac_tray.is_tray
+        assert mac_tray.program_path == tray_p
+        assert mac_tray.args.len() == 2u64
+        assert mac_tray.args[0u64] == "--only"
+        assert mac_tray.args[1u64] == "remote"
+
+        let mac_headless = build_service_spec(
+            ServiceOptions { action: .Install, channel_filter: .Remote, headless: true },
+            cli_p,
+            "/tmp/hexstream.log",
+            .None,
+            .MacOs,
+        )
+        assert !mac_headless.is_tray
+        assert mac_headless.program_path == cli_p
+        assert mac_headless.args[0u64] == "run"
+
+        let linux_spec = build_service_spec(opts, cli_p, "", .None, .Linux)
+        assert !linux_spec.is_tray
+        assert linux_spec.args[0u64] == "run"
+    }
+}

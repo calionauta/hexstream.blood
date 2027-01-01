@@ -1,0 +1,293 @@
+namespace hexstream.runtime
+
+pub const MAX_RELEASE_TARBALL_BYTES: u64 = 32_000_000u64
+pub const MAX_RELEASE_UNCOMPRESSED_BYTES: u64 = 64_000_000u64
+pub const MAX_CHECKSUMS_BYTES: u64 = 65_536u64
+pub const MAX_RELEASE_JSON_BYTES: u64 = 1_048_576u64
+
+/// Options for `hexstream update`.
+pub struct UpdateOptions {
+    pub check_only: bool = false,
+    pub quiet: bool = false,
+    pub restart: bool = false,
+    pub api_base_url: Option<str> = .None,
+}
+
+/// Outcome of comparing the installed version against the latest GitHub release.
+@derive(Eq, Show)
+pub struct UpdateCheck {
+    pub current_version: str,
+    pub latest: hexstream.ReleaseInfo,
+    pub update_available: bool,
+}
+
+/// Detects the current platform's release target using `std.os.target()` and `uname -m`.
+pub fn detect_release_target() -> Result<hexstream.ReleaseTarget, str> needs { std.sys.Process } {
+    let os_name = current_platform()
+    let cmd = std.sys.command("uname")
+    std.sys.arg(mut cmd, "-m")
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return .Err("failed running uname -m: ${err.kind}"),
+    }
+    if !exit_is_ok(out.status) {
+        return .Err("uname -m exited with error")
+    }
+    hexstream.ReleaseTarget.from_os_arch(os_name, out.stdout)
+}
+
+/// Compares `current` and `latest` using official `pkg/semver` precedence.
+pub fn is_newer_version(current: str, latest: str) -> Result<bool, str> {
+    let cur = match try semver.Version.parse(hexstream.strip_version_tag_prefix(current)) {
+        .Ok(v) => v,
+        .Err(err) => return .Err("invalid current version '$current': $err"),
+    }
+    let nxt = match try semver.Version.parse(hexstream.strip_version_tag_prefix(latest)) {
+        .Ok(v) => v,
+        .Err(err) => return .Err("invalid release version '$latest': $err"),
+    }
+    .Ok(semver.Version.cmp_precedence(cur, nxt) == .Less)
+}
+
+priv fn updater_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 20_000u64,
+        total_ms: 90_000u64,
+        idle_ms: 20_000u64,
+    }
+}
+
+priv fn http_get_bytes_following_redirects(
+    url: str,
+    accept: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, str> needs { http.Client } {
+    let base_req = match try http.ClientRequest.get(url)
+        .with_header("User-Agent", "hexstream/${hexstream.VERSION}") {
+        .Ok(r) => match try r.with_header("Accept", accept) {
+            .Ok(r2) => r2,
+            .Err(_) => return .Err("invalid Accept header"),
+        },
+        .Err(_) => return .Err("invalid User-Agent header"),
+    }
+    let versioned_req = if accept.contains("github") {
+        match try base_req.with_header("X-GitHub-Api-Version", "2022-11-28") {
+            .Ok(r3) => r3,
+            .Err(_) => return .Err("invalid X-GitHub-Api-Version header"),
+        }
+    } else {
+        base_req
+    }
+    let req = versioned_req.with_timeout(updater_timeout()).with_max_response_bytes(max_bytes)
+    let redir_cfg = http.RedirectConfig {
+        max_redirects: 8u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let resp = match try http.execute_with_redirects(req, redir_cfg) {
+        .Ok(r) => r,
+        .Err(err) => return .Err("download failed for $url: $err"),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("HTTP ${resp.status} fetching $url")
+    }
+    .Ok(resp.body)
+}
+
+/// Fetches and parses the latest release metadata for `target`.
+pub fn fetch_latest_release(
+    api_base: str,
+    target: hexstream.ReleaseTarget,
+) -> Result<UpdateCheck, str> needs { http.Client } {
+    let base = hexstream.trim_end_byte(api_base, '/')
+    let url = "$base/repos/${hexstream.DEFAULT_GITHUB_REPO}/releases/latest"
+    let body = http_get_bytes_following_redirects(url, "application/vnd.github+json", MAX_RELEASE_JSON_BYTES)?
+    let text = match try std.text.from_utf8_slice(body.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("release metadata is not valid UTF-8"),
+    }
+    let latest = match try hexstream.parse_github_latest_release(text, target) {
+        .Ok(info) => info,
+        .Err(err) => return .Err(err.message),
+    }
+    let update_available = is_newer_version(hexstream.VERSION, latest.version)?
+    .Ok(UpdateCheck {
+        current_version: hexstream.VERSION,
+        latest,
+        update_available,
+    })
+}
+
+/// Checks for a newer release passively (used by the macOS tray's 6h timer).
+pub fn check_for_update_background(
+    api_base: str,
+) -> Result<Option<hexstream.ReleaseInfo>, str> needs { http.Client, std.sys.Process } {
+    let target = detect_release_target()?
+    let chk = fetch_latest_release(api_base, target)?
+    if chk.update_available {
+        .Ok(.Some(chk.latest))
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Verifies `data`'s SHA-256 digest against lowercase/uppercase hex `expected_hex` in constant time.
+pub fn verify_sha256_hex(data: [u8], expected_hex: str) -> bool {
+    let digest = std.crypto.sha256(data)
+    let actual_hex = std.enc.hex_str(digest).lower()
+    let exp_lo = expected_hex.trim().lower()
+    if actual_hex.len() != 64u64 || exp_lo.len() != 64u64 {
+        return false
+    }
+    std.crypto.ct_eq(std.bytes.of_str(actual_hex), std.bytes.of_str(exp_lo))
+}
+
+/// Decompresses a `.tar.gz` release archive and extracts `hexstream` (required) and `hexstream-tray` (optional).
+/// Rejects path traversal and unexpected paths via `hexstream.safe_release_binary_name`.
+pub fn extract_release_binaries(
+    tar_gz: [u8],
+) -> Result<(Vec<u8>, Option<Vec<u8>>), str> {
+    let tar_bytes = match try std.compress.gzip.decompress(tar_gz, MAX_RELEASE_UNCOMPRESSED_BYTES) {
+        .Ok(b) => b,
+        .Err(err) => return .Err("failed decompressing release archive: $err"),
+    }
+    let reader = tar.Reader.new()
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let cli_bin: Option<Vec<u8>> = .None
+    let tray_bin: Option<Vec<u8>> = .None
+    let cur_name: Option<str> = .None
+    let cur_buf: Vec<u8> = []
+    loop {
+        let step = match try reader.next() {
+            .Ok(s) => s,
+            .Err(err) => return .Err("corrupt tar archive: $err"),
+        }
+        match step {
+            .Entry { header } => {
+                cur_buf.clear()
+                cur_name = if header.kind == .Regular {
+                    hexstream.safe_release_binary_name(header.path)
+                } else {
+                    .None
+                }
+            },
+            .Data { at, len } => {
+                if cur_name is .Some(_) {
+                    let buf_view = reader.buffer()
+                    cur_buf.push_bytes(buf_view[at..(at + len)])
+                }
+            },
+            .EntryEnd => {
+                if cur_name is .Some(name) {
+                    let data = std.mem.take(mut cur_buf)
+                    if name == "hexstream" {
+                        cli_bin = .Some(data)
+                    } else if name == "hexstream-tray" {
+                        tray_bin = .Some(data)
+                    }
+                }
+                cur_name = .None
+                cur_buf.clear()
+            },
+            .NeedMore | .End => break,
+        }
+    }
+    if (try reader.expect_end()) is .Err(err) {
+        return .Err("truncated tar archive: $err")
+    }
+    let .Some(cli_bytes) = cli_bin else {
+        return .Err("release archive did not contain 'hexstream' binary")
+    }
+    .Ok((cli_bytes, tray_bin))
+}
+
+/// Downloads, checksum-verifies, extracts, and atomically installs a release beside `target_cli_path`.
+/// Refuses Homebrew/Nix/system paths.
+pub fn apply_release_update(
+    info: hexstream.ReleaseInfo,
+    target_cli_path: str,
+) -> Result<(), str> needs { http.Client, std.sys.Fs, std.sys.Random } {
+    let resolved_cli = resolve_symlinks(target_cli_path)
+    if hexstream.detect_managed_install_reason(resolved_cli) is .Some(reason) {
+        return .Err("cannot self-update: $reason")
+    }
+    let sums_bytes = http_get_bytes_following_redirects(info.checksums_url, "text/plain", MAX_CHECKSUMS_BYTES)?
+    let sums_text = match try std.text.from_utf8_slice(sums_bytes.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("SHA256SUMS.txt is not valid UTF-8"),
+    }
+    let .Some(expected_sha) = hexstream.parse_sha256sums(sums_text, info.asset_name) else {
+        return .Err("SHA256SUMS.txt missing entry for ${info.asset_name}")
+    }
+    let archive_bytes = http_get_bytes_following_redirects(info.asset_url, "application/octet-stream", MAX_RELEASE_TARBALL_BYTES)?
+    if !verify_sha256_hex(archive_bytes.view_of(), expected_sha) {
+        return .Err("SHA-256 verification failed for ${info.asset_name}")
+    }
+    let (cli_bytes, tray_opt) = extract_release_binaries(archive_bytes.view_of())?
+    if (try write_atomic_mode(resolved_cli, cli_bytes.view_of(), 0o755u32, false)) is .Err(err) {
+        return .Err("failed installing $resolved_cli: ${err.kind}")
+    }
+    if tray_opt is .Some(tray_bytes) {
+        if parent_dir(resolved_cli) is .Some(dir) {
+            let tray_path = resolve_symlinks(join_path(dir, "hexstream-tray"))
+            if hexstream.detect_managed_install_reason(tray_path) is .Some(reason) {
+                return .Err("cannot self-update hexstream-tray: $reason")
+            }
+            if (try write_atomic_mode(tray_path, tray_bytes.view_of(), 0o755u32, false)) is .Err(err) {
+                return .Err("failed installing $tray_path: ${err.kind}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn print_update_msg(quiet: bool, msg: str) needs { std.sys.Stdio } {
+    if !quiet {
+        std.sys.Stdio.write_out("$msg\n") ?? ()
+    }
+}
+
+/// CLI entry point for `hexstream update [--check] [--quiet] [--restart]`.
+pub fn run_update(
+    opts: UpdateOptions,
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let target = match detect_release_target() {
+        .Ok(t) => t,
+        .Err(err) => { std.sys.Stdio.eprintln("error: $err"); return 1u8 },
+    }
+    let api_base = opts.api_base_url ?? hexstream.DEFAULT_GITHUB_API_BASE
+    let chk = match fetch_latest_release(api_base, target) {
+        .Ok(c) => c,
+        .Err(err) => { std.sys.Stdio.eprintln("error: $err"); return 1u8 },
+    }
+    if !chk.update_available {
+        print_update_msg(opts.quiet, "hexstream ${chk.current_version} is already up to date.")
+        return 0u8
+    }
+    if opts.check_only {
+        print_update_msg(opts.quiet, "Update available: ${chk.current_version} -> ${chk.latest.version} (${chk.latest.html_url})")
+        return 0u8
+    }
+    let exe_path = match resolve_self_executable() {
+        .Ok(p) => p,
+        .Err(err) => { std.sys.Stdio.eprintln("error: $err"); return 1u8 },
+    }
+    if apply_release_update(chk.latest, exe_path) is .Err(err) {
+        std.sys.Stdio.eprintln("error: $err")
+        return 1u8
+    }
+    if opts.restart && is_login_service_enabled() {
+        if restart_login_service() is .Err(err) {
+            std.sys.Stdio.eprintln("warning: updated to ${chk.latest.version}, but service restart failed: $err")
+            return 0u8
+        }
+        print_update_msg(opts.quiet, "Updated hexstream to ${chk.latest.version} and restarted service.")
+        return 0u8
+    }
+    print_update_msg(opts.quiet, "Updated hexstream to ${chk.latest.version} — restart hexstream to use the new version.")
+    0u8
+}

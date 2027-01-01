@@ -87,3 +87,26 @@ test "parse_args supports --only standalone push url run sse fan-out and --from-
     let watch_cmd = parse_args(["watch", "--only", "remote", "--from-start"])?
     assert watch_cmd is .Watch { channel_filter: .Remote, from_start: true, .. }
 }
+
+test "parse_args supports service and update commands and rejects invalid flags" {
+    let svc_install = parse_args(["service", "install", "--only", "remote", "--headless", "--config", "/tmp/c.json"])?
+    assert svc_install is .Service {
+        action: .Install,
+        channel_filter: .Remote,
+        headless: true,
+        config_path: .Some("/tmp/c.json"),
+        ..
+    }
+    assert parse_args(["service", "uninstall"])? is .Service { action: .Uninstall, .. }
+    assert parse_args(["service", "status"])? is .Service { action: .Status, .. }
+    assert parse_args(["service", "start"])? is .Service { action: .Start, .. }
+    assert parse_args(["service", "stop"])? is .Service { action: .Stop, .. }
+    assert parse_args(["service", "restart"])? is .Service { action: .Restart, .. }
+    assert (try parse_args(["service"])) is .Err(_)
+    assert (try parse_args(["service", "bogus"])) is .Err(_)
+
+    let upd = parse_args(["update", "--check", "--quiet", "--restart"])?
+    assert upd is .Update { check_only: true, quiet: true, restart: true }
+    assert parse_args(["update", "-q"])? is .Update { check_only: false, quiet: true, restart: false }
+    assert (try parse_args(["update", "--nope"])) is .Err(_)
+}

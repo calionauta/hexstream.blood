@@ -231,11 +231,53 @@ pub fn run_pair(
     0u8
 }
 
-/// Prints Blood Hex discovery, health, and pairing status as JSON to stdout.
+/// In-process control action sent from the macOS tray companion to the embedded bridge loop.
+@derive(Eq, Show, Copy)
+pub enum BridgeControlAction {
+    Pause,
+    Resume,
+    Restart,
+    Stop,
+}
+
+/// Options for running the shared bridge session (used by both CLI and macOS tray).
+pub struct BridgeSessionOptions {
+    pub run_opts: RunOptions,
+    pub mode: str,
+    pub use_signals: bool,
+    pub skip_lock: bool = false,
+    pub enable_control_sock: bool = true,
+}
+
+/// Queries live bridge state via `control.sock` and appends it to the `run_status` JSON object.
+priv fn append_live_bridge_status(
+    mut ob: std.json.ObjectBuilder,
+    config_override: Option<str>,
+) needs { std.os.Libc, std.sys.Env, std.sys.Poll } {
+    let sock_res: Result<str, hexstream.ParseError> = try resolve_control_sock_path(config_override)
+    let .Ok(sock_path) = sock_res else {
+        ob.push("bridgeRunning", .Bool { value: false })
+        return
+    }
+    let .Some(live) = query_live_bridge_status(sock_path) else {
+        ob.push("bridgeRunning", .Bool { value: false })
+        return
+    }
+    ob.push("bridgeRunning", .Bool { value: live.bridge_running })
+    ob.push("bridgeMode", .Str { value: live.mode })
+    ob.push("bridgePaused", .Bool { value: live.paused })
+    ob.push("bridgeConnected", .Bool { value: live.connected })
+    ob.push("bridgeCaptureMode", .Str { value: live.capture_mode.as_str() })
+    ob.push("bridgeOutboxLen", std.json.Value.from_u64(live.outbox_len))
+    ob.push("bridgePid", std.json.Value.from_u64(live.pid))
+    ob.push("bridgeLastError", .Str { value: live.last_heartbeat_err })
+}
+
+/// Prints Blood Hex discovery, health, pairing, and live bridge status as JSON to stdout.
 pub fn run_status(
     config_override: Option<str>,
     data_dir: Option<str>,
-) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { std.os.Libc, http.Client, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
     let disc = discover_hex(data_dir)
     let ob = std.json.object()
     ob.push("version", .Str { value: hexstream.VERSION })
@@ -272,6 +314,7 @@ pub fn run_status(
     } else {
         ob.push("paired", .Bool { value: false })
     }
+    append_live_bridge_status(mut ob, config_override)
     std.sys.Stdio.write_out("${ob.finish().encode()}\n") ?? ()
     0u8
 }
@@ -287,7 +330,7 @@ priv fn emit_filtered_stdout(events: [hexstream.SinkEvent], filter: hexstream.Ch
 /// Watches Blood Hex meeting transcripts and emits NDJSON lines to stdout.
 pub fn run_watch(
     opts: WatchOptions,
-) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(disc) = discover_hex(opts.data_dir) else {
         std.sys.Stdio.eprintln("error: Blood Hex data directory not found (pass --data-dir or set HEX_DATA_DIR)")
         return 1u8
@@ -301,13 +344,21 @@ pub fn run_watch(
     let events: Vec<hexstream.SinkEvent> = []
     tailer.scan_all(opts.session_id, 0u64, mut events)
     emit_filtered_stdout(events, opts.channel_filter)
+    let batch: Vec<hexstream.SinkEvent> = []
     loop {
         if should_stop(signals) {
             break
         }
-        let batch: Vec<hexstream.SinkEvent> = []
-        tailer.poll_batch(500u64, opts.session_id, 0u64, mut batch)
-        emit_filtered_stdout(batch, opts.channel_filter)
+        batch.clear()
+        let attached = tailer.poll_batch_checked(1_000u64, opts.session_id, 0u64, mut batch)
+        if batch.len() > 0u64 {
+            emit_filtered_stdout(batch, opts.channel_filter)
+        }
+        if !attached {
+            if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 })) is .Err(_) {
+                break
+            }
+        }
     }
     0u8
 }
@@ -318,7 +369,7 @@ priv fn tailer_to_sse_loop(
     from_start: bool,
     channel_filter: hexstream.ChannelFilter,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, http.SseHub } {
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, http.SseHub } {
     let tailer = open_tailer(meetings_dir, state_path, from_start)
     defer tailer.close()
     let _ = tailer.attach()
@@ -329,17 +380,21 @@ priv fn tailer_to_sse_loop(
             let _ = publish_sse_event(ev)
         }
     }
+    let batch: Vec<hexstream.SinkEvent> = []
     loop {
         let done = std.sync.Shared.with(stop, |flag| flag.load(.Acquire))
         if done {
             break
         }
-        let batch: Vec<hexstream.SinkEvent> = []
-        tailer.poll_batch(500u64, "", 0u64, mut batch)
+        batch.clear()
+        let attached = tailer.poll_batch_checked(2_000u64, "", 0u64, mut batch)
         for ev in batch {
             if channel_filter.allows_event(ev) {
                 let _ = publish_sse_event(ev)
             }
+        }
+        if !attached && !sleep_stop_aware(stop, 2_000u64) {
+            break
         }
     }
     std.sync.Shared.release_atomic(move stop)
@@ -550,7 +605,7 @@ priv fn build_push_ctx(opts: PushOptions) -> Result<PushRuntimeCtx, u8> needs { 
 /// Pushes Blood Hex utterances and reconciled payloads (saved config or standalone `<url>`).
 pub fn run_push(
     opts: PushOptions,
-) -> u8 needs { std.os.Libc, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+) -> u8 needs { std.os.Libc, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let ctx = match build_push_ctx(opts) {
         .Ok(c) => c,
         .Err(code) => return code,
@@ -563,14 +618,20 @@ pub fn run_push(
     let initial: Vec<hexstream.SinkEvent> = []
     tailer.scan_all(ctx.session_id, 0u64, mut initial)
     push_events_into_outbox(mut ctx.pusher, initial, ctx.channel_filter)
+    let batch: Vec<hexstream.SinkEvent> = []
     loop {
         if should_stop(signals) {
             break
         }
-        let batch: Vec<hexstream.SinkEvent> = []
-        tailer.poll_batch(500u64, ctx.session_id, 0u64, mut batch)
+        batch.clear()
+        let attached = tailer.poll_batch_checked(1_000u64, ctx.session_id, 0u64, mut batch)
         if batch.len() > 0u64 || !ctx.pusher.outbox.is_empty() {
             push_events_into_outbox(mut ctx.pusher, batch, ctx.channel_filter)
+        }
+        if !attached {
+            if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 })) is .Err(_) {
+                break
+            }
         }
     }
     0u8
@@ -642,7 +703,7 @@ priv fn bridge_tailer_worker(
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move session_box: std.sync.Shared<std.sync.Mutex<(str, u64)>>,
     move sink: std.sync.Sink<hexstream.SinkEvent>,
-) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, http.SseHub } {
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, http.SseHub } {
     let tailer = HexTailer.new(meetings_dir, state_path)
     defer tailer.close()
     let _ = tailer.attach()
@@ -655,19 +716,23 @@ priv fn bridge_tailer_worker(
             let _ = sink.try_send(ev.clone())
         }
     }
+    let batch: Vec<hexstream.SinkEvent> = []
     loop {
         let done = std.sync.Shared.with(stop, |flag| flag.load(.Acquire))
         if done {
             break
         }
         let (sid, epoch) = std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| (p.0.clone(), p.1))
-        let batch: Vec<hexstream.SinkEvent> = []
-        tailer.poll_batch(250u64, sid, epoch, mut batch)
+        batch.clear()
+        let attached = tailer.poll_batch_checked(2_000u64, sid, epoch, mut batch)
         for ev in batch {
             if channel_filter.allows_event(ev) {
                 let _ = publish_sse_event(ev)
                 let _ = sink.try_send(ev.clone())
             }
+        }
+        if !attached && !sleep_stop_aware(stop, 2_000u64) {
+            break
         }
     }
     std.sync.Sink.release(move sink)
@@ -698,7 +763,8 @@ priv fn drain_bridge_commands(
 priv fn drain_bridge_events(
     ev_ch: view std.sync.Channel<hexstream.SinkEvent>,
     mut pusher: PushClient,
-) needs { http.Client, std.sys.Clock } {
+    paused: bool,
+) -> bool needs { http.Client, std.sys.Clock } {
     let pending = false
     loop {
         match ev_ch.try_recv() {
@@ -718,9 +784,161 @@ priv fn drain_bridge_events(
             _ => break,
         }
     }
-    if pending || !pusher.outbox.is_empty() {
+    if !paused && (pending || !pusher.outbox.is_empty()) {
         let _ = pusher.flush()
     }
+    pending
+}
+
+priv fn sync_live_snapshot(
+    live_box: view std.sync.Shared<std.sync.Mutex<hexstream.BridgeLiveState>>,
+    next: hexstream.BridgeLiveState,
+) needs { BridgeObserver } {
+    let changed = std.sync.Shared.with_mutex(live_box, |mut cur: hexstream.BridgeLiveState| -> bool {
+        let diff = hexstream.BridgeLiveState.observable_changed(cur, next)
+        cur = next.clone()
+        diff
+    })
+    if changed {
+        BridgeObserver.on_state_changed(next)
+    }
+}
+
+priv fn build_initial_live_state(
+    mode: str,
+    cfg: BridgeConfig,
+    channel_filter: hexstream.ChannelFilter,
+    started_at_ms: i64,
+) -> hexstream.BridgeLiveState {
+    let st = hexstream.BridgeLiveState.empty(mode, std.os.current_pid().to_u64())
+    st.bridge_running = true
+    st.started_at_ms = started_at_ms
+    st.server_url = cfg.server_url.clone()
+    st.device_id = cfg.device_id.clone()
+    st.channel_filter = channel_filter
+    st
+}
+
+priv struct BridgeLoopState {
+    paused: bool = false,
+    connected: bool = false,
+    last_hb_ok_ms: i64 = 0,
+    last_hb_err: str = "",
+    last_hb_ms: i64 = 0,
+    last_health: hexstream.HexHealthStatus,
+    started_at_ms: i64,
+    mode: str,
+}
+
+priv fn drain_control_actions(
+    ctrl_rx: Option<view std.sync.Channel<BridgeControlAction>>,
+    mut st: BridgeLoopState,
+    mut local_api: LocalApiClient,
+) -> bool needs { http.Client, std.sys.Fs } {
+    let .Some(ch) = ctrl_rx else {
+        return false
+    }
+    loop {
+        match ch.try_recv() {
+            .Ok(.Pause) => {
+                st.paused = true
+                let _ = local_api.stop_meeting_if_started()
+                st.last_hb_ms = 0
+            },
+            .Ok(.Resume) => {
+                st.paused = false
+                st.last_hb_ms = 0
+            },
+            .Ok(.Restart) => {
+                st.paused = false
+                st.last_hb_ms = 0
+                st.last_hb_err = ""
+                local_api.api = .None
+                local_api.capabilities_probed_port = 0u16
+                local_api.capabilities_probed_pid = 0u64
+            },
+            .Ok(.Stop) => return true,
+            _ => break,
+        }
+    }
+    false
+}
+
+priv fn bridge_stop_requested(
+    mut sig_opt: Option<std.sys.SignalWatcher>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Signals } {
+    if std.sync.Shared.with(stop_flag, |flag| flag.load(.Acquire)) {
+        return true
+    }
+    let taken = std.mem.replace(mut sig_opt, .None)
+    if move taken is .Some(w) {
+        let hit = should_stop(w)
+        let old = std.mem.replace(mut sig_opt, .Some(move w))
+        if move old is .Some(prev) {
+            prev.close() ?? ()
+        }
+        return hit
+    }
+    false
+}
+
+priv fn snapshot_from_loop(
+    spec: BridgeLoopSpec,
+    ctrl: BridgeController,
+    st: BridgeLoopState,
+    outbox_len: u64,
+) -> hexstream.BridgeLiveState {
+    hexstream.BridgeLiveState {
+        bridge_running: true,
+        paused: st.paused,
+        mode: st.mode.clone(),
+        pid: std.os.current_pid().to_u64(),
+        version: hexstream.VERSION,
+        started_at_ms: st.started_at_ms,
+        server_url: spec.cfg.server_url.clone(),
+        device_id: spec.cfg.device_id.clone(),
+        channel_filter: spec.channel_filter,
+        connected: st.connected,
+        last_heartbeat_ok_ms: st.last_hb_ok_ms,
+        last_heartbeat_err: st.last_hb_err.clone(),
+        outbox_len,
+        capture_mode: ctrl.capture_mode,
+        bound_session_id: ctrl.bound_session_id.clone(),
+        hex_health: st.last_health.clone(),
+        available_update: .None,
+    }
+}
+
+priv fn run_bridge_heartbeat(
+    now_ms: i64,
+    mut st: BridgeLoopState,
+    mut ctrl: BridgeController,
+    mut local_api: LocalApiClient,
+    mut pusher: PushClient,
+    session_box: view std.sync.Shared<std.sync.Mutex<(str, u64)>>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, http.SseHub, SseServerState } {
+    let health = probe_and_sync_health(mut local_api, ctrl.capture_mode, ctrl.last_command_id)
+    st.last_health = health.clone()
+    if !st.paused {
+        match pusher.send_heartbeat(health, now_ms) {
+            .Ok(hb_resp) => {
+                st.connected = true
+                st.last_hb_ok_ms = now_ms
+                st.last_hb_err = ""
+                ctrl.apply_heartbeat_response(hb_resp, mut local_api)
+                std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
+                    p.0 = ctrl.bound_session_id.clone()
+                    p.1 = ctrl.source_epoch
+                })
+            },
+            .Err(err) => {
+                st.connected = false
+                st.last_hb_err = err
+            },
+        }
+    }
+    st.last_hb_ms = now_ms
 }
 
 priv struct BridgeLoopSpec {
@@ -728,20 +946,45 @@ priv struct BridgeLoopSpec {
     meetings_dir: str,
     state_path: str,
     channel_filter: hexstream.ChannelFilter,
+    mode: str,
+    started_at_ms: i64,
+    channel: hexstream.HexChannel,
+    use_signals: bool,
+}
+
+priv struct BridgeClients {
+    local_api: LocalApiClient,
+    pusher: PushClient,
 }
 
 priv fn run_bridge_loop(
-    signals: view std.sys.SignalWatcher,
     spec: BridgeLoopSpec,
-    mut local_api: LocalApiClient,
-    mut pusher: PushClient,
-    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
     sse_handle: Option<view http.ServerHandle>,
-) needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, http.SseHub, SseServerState } {
+    mut clients: BridgeClients,
+    ctrl_rx: Option<view std.sync.Channel<BridgeControlAction>>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    live_box: view std.sync.Shared<std.sync.Mutex<hexstream.BridgeLiveState>>,
+) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, http.SseHub, SseServerState, BridgeObserver } {
+    let sig_opt: Option<std.sys.SignalWatcher> = if spec.use_signals {
+        let .Some(s) = open_stop_signals() else { return 1u8 }
+        .Some(move s)
+    } else {
+        .None
+    }
+    defer {
+        if move sig_opt is .Some(s) {
+            s.close() ?? ()
+        }
+    }
     let ctrl = BridgeController.new()
     let session_box = std.sync.Shared.new_mutex(("", 0u64))
     let cmd_ch = std.sync.Channel.new<hexstream.BridgeCommand>(128u64)
     let ev_ch = std.sync.Channel.new<hexstream.SinkEvent>(512u64)
+    let loop_st = BridgeLoopState {
+        last_health: hexstream.HexHealthStatus.default(spec.channel),
+        started_at_ms: spec.started_at_ms,
+        mode: spec.mode.clone(),
+    }
     scope {
         let sse_task = fork {
             bridge_sse_worker(
@@ -763,27 +1006,32 @@ priv fn run_bridge_loop(
                 ev_ch.sink(),
             )
         }
-        let last_hb_ms: i64 = 0
         let hb_interval = spec.cfg.heartbeat_interval_ms.to_i64()
         loop {
-            if should_stop(signals) {
+            if bridge_stop_requested(mut sig_opt, stop_flag) {
                 break
             }
-            drain_bridge_commands(cmd_ch, mut ctrl, mut local_api, session_box)
-            drain_bridge_events(ev_ch, mut pusher)
-            let now_ms = now_epoch_ms()
-            if now_ms - last_hb_ms >= hb_interval || last_hb_ms == 0 {
-                let health = probe_and_sync_health(mut local_api, ctrl.capture_mode, ctrl.last_command_id)
-                if pusher.send_heartbeat(health, now_ms) is .Ok(hb_resp) {
-                    ctrl.apply_heartbeat_response(hb_resp, mut local_api)
-                    std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
-                        p.0 = ctrl.bound_session_id.clone()
-                        p.1 = ctrl.source_epoch
-                    })
-                }
-                last_hb_ms = now_ms
+            if drain_control_actions(ctrl_rx, mut loop_st, mut clients.local_api) {
+                break
             }
-            if (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) {
+            if !loop_st.paused {
+                drain_bridge_commands(cmd_ch, mut ctrl, mut clients.local_api, session_box)
+            }
+            let saw_ev = drain_bridge_events(ev_ch, mut clients.pusher, loop_st.paused)
+            let now_ms = now_epoch_ms()
+            if now_ms - loop_st.last_hb_ms >= hb_interval || loop_st.last_hb_ms == 0 {
+                run_bridge_heartbeat(now_ms, mut loop_st, mut ctrl, mut clients.local_api, mut clients.pusher, session_box)
+                sync_live_snapshot(live_box, snapshot_from_loop(spec, ctrl, loop_st, clients.pusher.outbox.len()))
+            } else if saw_ev || clients.pusher.outbox.len() > 0u64 {
+                sync_live_snapshot(live_box, snapshot_from_loop(spec, ctrl, loop_st, clients.pusher.outbox.len()))
+            }
+            // Adaptive sleep cuts idle wakeups 5x-10x while keeping active capture responsive.
+            let sleep_ms: u64 = if !loop_st.paused && (saw_ev || ctrl.capture_mode == .Active || !clients.pusher.outbox.is_empty()) {
+                150u64
+            } else {
+                500u64
+            }
+            if !sleep_stop_aware(stop_flag, sleep_ms) {
                 break
             }
         }
@@ -794,9 +1042,13 @@ priv fn run_bridge_loop(
         tail_task.join_ok()
         sse_task.join_ok()
     }
+    let stopped_state = snapshot_from_loop(spec, ctrl, loop_st, clients.pusher.outbox.len())
+    stopped_state.bridge_running = false
+    sync_live_snapshot(live_box, stopped_state)
     std.sync.Channel.release(move cmd_ch)
     std.sync.Channel.release(move ev_ch)
     std.sync.Shared.release_mutex(move session_box)
+    0u8
 }
 
 priv fn release_bind_err_item(move res: Result<(), std.sync.SendError<Result<http.ServerHandle, str>>>) {
@@ -812,12 +1064,12 @@ priv fn run_bridge_with_sse(
     sse_port: u16,
     sse_token_opt: Option<str>,
     allow_origins: Vec<str>,
-    signals: view std.sys.SignalWatcher,
     spec: BridgeLoopSpec,
-    mut local_api: LocalApiClient,
-    mut pusher: PushClient,
+    mut clients: BridgeClients,
+    ctrl_rx: Option<view std.sync.Channel<BridgeControlAction>>,
     stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
-) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    live_box: view std.sync.Shared<std.sync.Mutex<hexstream.BridgeLiveState>>,
+) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, BridgeObserver } {
     let raw_token = match resolve_sse_token(sse_token_opt) {
         .Ok(t) => t,
         .Err(msg) => {
@@ -825,11 +1077,11 @@ priv fn run_bridge_with_sse(
             return 1u8
         },
     }
-    let init_health = local_api.probe_health_only(.Standby, "")
+    let init_health = clients.local_api.probe_health_only(.Standby, "")
     if init_health.hex_running && init_health.model_name.len() == 0u64 {
-        local_api.fetch_capabilities(mut init_health)
+        clients.local_api.fetch_capabilities(mut init_health)
     }
-    let run_res: Result<(), str> = try {
+    let run_res: Result<u8, str> = try {
         provide {
             http.SseHub.Memory(http.SseHubConfig {}),
             http.WorkerLane.None,
@@ -839,7 +1091,7 @@ priv fn run_bridge_with_sse(
             LocalSseExchange,
         } {
             let ready_ch = std.sync.Channel.new<Result<http.ServerHandle, str>>(1u64)
-            let scope_res: Result<(), str> = scope {
+            let scope_res: Result<u8, str> = scope {
                 let srv_task = fork {
                     let srv_sink = ready_ch.sink()
                     let bind_res: Result<(http.BoundServer, http.ServerHandle), str> = try {
@@ -875,11 +1127,11 @@ priv fn run_bridge_with_sse(
                         if sse_token_opt is .None {
                             std.sys.Stdio.eprintln("Stream token: $raw_token")
                         }
-                        run_bridge_loop(signals, spec, mut local_api, mut pusher, stop_flag, .Some(handle))
+                        let code = run_bridge_loop(spec, .Some(handle), mut clients, ctrl_rx, stop_flag, live_box)
                         handle.shutdown()
                         handle.release()
                         srv_task.join_ok()
-                        .Ok(())
+                        .Ok(code)
                     },
                     .Err(msg) => {
                         srv_task.join_ok()
@@ -897,58 +1149,135 @@ priv fn run_bridge_with_sse(
     } catch {
         std.sys.IoError { kind, .. } => .Err("io error: $kind"),
     }
-    if run_res is .Err(err) {
-        std.sys.Stdio.eprintln("error: SSE fan-out server failed: $err")
-        return 1u8
+    match run_res {
+        .Ok(code) => code,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: SSE fan-out server failed: $err")
+            1u8
+        },
     }
-    0u8
 }
 
-/// Runs the full paired bridge: SSE command stream + 5s heartbeat + `pkg/watch` tailer + HTTP push
-/// (and optional localhost SSE fan-out when `opts.sse_port` is set).
-pub fn run_bridge(
-    opts: RunOptions,
-) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+/// Runs the shared paired bridge session with single-instance `flock`, mode-`0o600` `control.sock`,
+/// optional in-process control channel, and `BridgeObserver` notifications.
+pub fn run_bridge_session(
+    session_opts: BridgeSessionOptions,
+    ctrl_rx: Option<view std.sync.Channel<BridgeControlAction>>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, BridgeObserver } {
+    let opts = session_opts.run_opts
     let .Some(ctx) = load_bridge_runtime_ctx(opts.config_path, opts.state_path, opts.data_dir, false) else {
         return 1u8
     }
-    let .Some(signals) = open_stop_signals() else { return 1u8 }
-    defer { signals.close() ?? () }
+    let sock_path: str = if session_opts.enable_control_sock {
+        match try resolve_control_sock_path(opts.config_path) {
+            .Ok(p) => p,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    let sock_opt: Option<str> = if sock_path.len() > 0u64 { .Some(sock_path.clone()) } else { .None }
+    let lock_opt: Option<InstanceLock> = if session_opts.skip_lock {
+        .None
+    } else {
+        let .Ok(lock_path) = try resolve_lock_path(opts.config_path) else {
+            std.sys.Stdio.eprintln("error: failed resolving lock path")
+            return 1u8
+        }
+        match acquire_instance_lock_with_grace(lock_path, sock_opt, 10u64) {
+            .Ok(.Some(lk)) => .Some(move lk),
+            .Ok(.None) => {
+                std.sys.Stdio.eprintln("error: another hexstream bridge instance is already running")
+                return 3u8
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            },
+        }
+    }
+    defer {
+        if move lock_opt is .Some(lk) {
+            lk.release()
+        }
+    }
 
     let BridgeRuntimeCtx { cfg, state_path, data_dir, meetings_dir, channel, api } = move ctx
     let local_api = LocalApiClient.new(data_dir, channel, move api)
-    defer {
-        let _ = local_api.stop_meeting_if_started()
-    }
+    let started_at_ms = now_epoch_ms()
+    let init_live = build_initial_live_state(session_opts.mode, cfg, opts.channel_filter, started_at_ms)
+    let live_box = std.sync.Shared.new_mutex(init_live.clone())
+    defer std.sync.Shared.release_mutex(move live_box)
+    BridgeObserver.on_state_changed(init_live)
     let tok_copy = std.Redacted.new(std.Redacted.expose(cfg.token).to_owned())
     let pusher = PushClient.new(cfg.server_url, move tok_copy, cfg.auth_header)
-    let stop_flag = std.sync.Shared.new_atomic(false)
-    std.sys.Stdio.eprintln("hexstream running: device=${cfg.device_id} server=${cfg.server_url}")
+    let clients = BridgeClients { local_api, pusher }
+    defer {
+        let _ = clients.local_api.stop_meeting_if_started()
+    }
+    std.sys.Stdio.eprintln("hexstream running (${session_opts.mode}): device=${cfg.device_id} server=${cfg.server_url}")
     let spec = BridgeLoopSpec {
         cfg,
         meetings_dir,
         state_path,
         channel_filter: opts.channel_filter,
+        mode: session_opts.mode.clone(),
+        started_at_ms,
+        channel,
+        use_signals: session_opts.use_signals,
     }
-    let code = if opts.sse_port is .Some(sse_port) && sse_port > 0u16 {
-        run_bridge_with_sse(
-            sse_port,
-            opts.sse_token,
-            opts.allow_origins,
-            signals,
-            spec,
-            mut local_api,
-            mut pusher,
+    let sock_stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move sock_stop)
+    scope {
+        let sock_task = fork {
+            if sock_path.len() > 0u64 {
+                if ControlSocketServer.bind(sock_path) is .Ok(srv) {
+                    run_control_socket_loop(move srv, sock_stop.share(), live_box.share())
+                }
+            }
+        }
+        let code: u8 = if opts.sse_port is .Some(sse_port) && sse_port > 0u16 {
+            run_bridge_with_sse(sse_port, opts.sse_token, opts.allow_origins, spec, mut clients, ctrl_rx, stop_flag, live_box)
+        } else {
+            provide {
+                http.SseHub.None,
+                SseServerState.None,
+            } {
+                run_bridge_loop(spec, .None, mut clients, ctrl_rx, stop_flag, live_box)
+            }
+        }
+        if sock_path.len() > 0u64 {
+            std.sync.Shared.with(sock_stop, |flag| flag.store(true, .Release))
+            wake_control_socket(sock_path)
+        }
+        sock_task.join_ok()
+        code
+    }
+}
+
+/// Runs the full paired bridge CLI command: SSE command stream + 5s heartbeat + `pkg/watch` tailer + HTTP push
+/// (and optional localhost SSE fan-out when `opts.sse_port` is set).
+pub fn run_bridge(
+    opts: RunOptions,
+) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    if std.os.target() is .MacOs {
+        if (try resolve_service_log_path()) is .Ok(log_p) {
+            rotate_log_if_oversized(log_p, DEFAULT_SERVICE_LOG_MAX_BYTES)
+        }
+    }
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    let code = provide { BridgeObserver.None } {
+        run_bridge_session(
+            BridgeSessionOptions {
+                run_opts: opts.clone(),
+                mode: "cli",
+                use_signals: true,
+                skip_lock: false,
+            },
+            .None,
             stop_flag,
         )
-    } else {
-        provide {
-            http.SseHub.None,
-            SseServerState.None,
-        } {
-            run_bridge_loop(signals, spec, mut local_api, mut pusher, stop_flag, .None)
-        }
-        0u8
     }
     std.sync.Shared.release_atomic(move stop_flag)
     code

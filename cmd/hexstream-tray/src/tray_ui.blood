@@ -1,0 +1,356 @@
+namespace hexstream.tray
+
+pub const PANEL_W: f32 = 308.0
+pub const PANEL_H: f32 = 268.0
+
+/// Visual state mapped to the menu bar icon color/badge and popover status pill.
+@derive(Eq, Show, Copy)
+pub enum TrayVisualState {
+    Stopped,
+    Paused,
+    Standby,
+    Recording,
+    Error,
+}
+
+pub fn TrayVisualState.code(v: TrayVisualState) -> u32 {
+    match v {
+        .Stopped => 0u32,
+        .Paused => 1u32,
+        .Standby => 2u32,
+        .Recording => 3u32,
+        .Error => 4u32,
+    }
+}
+
+pub fn TrayVisualState.label(v: TrayVisualState) -> str {
+    match v {
+        .Stopped => "Stopped",
+        .Paused => "Paused",
+        .Standby => "Standby",
+        .Recording => "Recording",
+        .Error => "Error",
+    }
+}
+
+pub fn TrayVisualState.badge_tone(v: TrayVisualState) -> ui.kit.BadgeTone {
+    match v {
+        .Stopped => .Neutral,
+        .Paused => .Warn,
+        .Standby => .Ok,
+        .Recording => .Danger,
+        .Error => .Warn,
+    }
+}
+
+/// Pure derivation of the menu bar icon state from a live bridge snapshot.
+pub fn derive_visual_state(s: hexstream.BridgeLiveState) -> TrayVisualState {
+    if !s.bridge_running {
+        return .Stopped
+    }
+    if s.paused {
+        return .Paused
+    }
+    if s.last_heartbeat_err.len() > 0u64 {
+        return .Error
+    }
+    if s.capture_mode == .Active || s.hex_health.active_meeting_id.len() > 0u64 {
+        return .Recording
+    }
+    if !s.connected {
+        return .Error
+    }
+    .Standby
+}
+
+/// Builds a concise tooltip / VoiceOver label for the macOS status item.
+pub fn derive_tooltip(s: hexstream.BridgeLiveState) -> str {
+    let vis = derive_visual_state(s)
+    if vis == .Error && s.last_heartbeat_err.len() > 0u64 {
+        return "Hexstream · ${vis.label()} (${s.last_heartbeat_err})"
+    }
+    if vis == .Recording && s.hex_health.active_meeting_id.len() > 0u64 {
+        return "Hexstream · Recording"
+    }
+    "Hexstream · ${vis.label()}"
+}
+
+/// UI state for passive/manual update checks.
+@derive(Eq, Show)
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available { version: str, info: hexstream.ReleaseInfo },
+    Updating,
+    Failed { message: str },
+}
+
+/// Single window identifier for the lazy popover panel.
+@derive(Copy, Eq, Show)
+pub enum TrayWin {
+    Popover,
+}
+
+/// Messages processed by the tray UI state machine.
+@derive(Eq, Show)
+pub enum TrayMsg {
+    TogglePopover { anchor_x: f32, anchor_y: f32 },
+    DismissPopover,
+    WindowFocusChanged { focused: bool },
+    PauseResume,
+    RestartBridge,
+    ToggleLogin,
+    PassiveUpdateCheck,
+    ManualUpdateCheck,
+    ApplyUpdate,
+    UpdateCheckFinished { result: Result<Option<hexstream.ReleaseInfo>, str> },
+    UpdateApplyFinished { result: Result<str, str> },
+    OpenLogs,
+    Quit,
+}
+
+/// Side effect returned by `apply_tray_ui_msg` for the shell loop to execute.
+@derive(Eq, Show)
+pub enum TrayEffect {
+    None,
+    SendBridgeAction { action: hexstream.runtime.BridgeControlAction },
+    SetLoginEnabled { enabled: bool },
+    CheckUpdates,
+    InstallUpdate { info: hexstream.ReleaseInfo },
+    OpenLogs,
+    Quit,
+}
+
+/// Immutable-friendly state snapshot rendered by `draw_popover`.
+pub struct TrayState {
+    pub live: hexstream.BridgeLiveState,
+    pub popover_open: bool = false,
+    pub popover_seen_focus: bool = false,
+    pub anchor: ui.app.Point = ui.app.Point { x: 120.0, y: 600.0 },
+    pub login_enabled: bool = false,
+    pub update_state: UpdateUiState = .Idle,
+    pub status_note: str = "",
+}
+
+pub fn TrayState.new(
+    live: hexstream.BridgeLiveState,
+    login_enabled: bool,
+) -> TrayState {
+    TrayState { live: live.clone(), login_enabled }
+}
+
+pub fn TrayState.has_available_update(s: TrayState) -> bool {
+    s.update_state is .Available { .. }
+}
+
+/// Pure message reducer keeping UI transitions cleanly unit-testable offline.
+pub fn apply_tray_ui_msg(mut s: TrayState, move msg: TrayMsg) -> TrayEffect {
+    match move msg {
+        .TogglePopover { anchor_x, anchor_y } => {
+            s.anchor = ui.app.Point { x: anchor_x, y: anchor_y }
+            s.popover_open = !s.popover_open
+            s.popover_seen_focus = false
+            .None
+        },
+        .DismissPopover => {
+            s.popover_open = false
+            s.popover_seen_focus = false
+            .None
+        },
+        .WindowFocusChanged { focused } => {
+            if focused {
+                s.popover_seen_focus = true
+            } else if s.popover_seen_focus {
+                s.popover_open = false
+                s.popover_seen_focus = false
+            }
+            .None
+        },
+        .PauseResume => {
+            let next_pause = !s.live.paused
+            s.live.paused = next_pause
+            .SendBridgeAction { action: if next_pause { .Pause } else { .Resume } }
+        },
+        .RestartBridge => {
+            s.status_note = "Restarting..."
+            .SendBridgeAction { action: .Restart }
+        },
+        .ToggleLogin => {
+            let next = !s.login_enabled
+            s.login_enabled = next
+            .SetLoginEnabled { enabled: next }
+        },
+        .PassiveUpdateCheck | .ManualUpdateCheck => {
+            if s.update_state is .Checking || s.update_state is .Updating {
+                return .None
+            }
+            s.update_state = .Checking
+            .CheckUpdates
+        },
+        .ApplyUpdate => {
+            let picked: Option<hexstream.ReleaseInfo> = match s.update_state {
+                .Available { info, .. } => .Some(info.clone()),
+                _ => .None,
+            }
+            if move picked is .Some(info) {
+                s.update_state = .Updating
+                return .InstallUpdate { info }
+            }
+            .None
+        },
+        .UpdateCheckFinished { result } => {
+            match result {
+                .Ok(.Some(info)) => {
+                    s.live.available_update = .Some(info.version.clone())
+                    s.update_state = .Available { version: info.version.clone(), info }
+                },
+                .Ok(.None) => {
+                    s.live.available_update = .None
+                    s.update_state = .UpToDate
+                },
+                .Err(err_msg) => {
+                    s.update_state = .Failed { message: err_msg }
+                },
+            }
+            .None
+        },
+        .UpdateApplyFinished { result } => {
+            match result {
+                .Ok(ver) => {
+                    s.status_note = "Updated to v$ver"
+                    s.update_state = .UpToDate
+                },
+                .Err(err_msg) => {
+                    s.status_note = err_msg.clone()
+                    s.update_state = .Failed { message: err_msg }
+                },
+            }
+            .None
+        },
+        .OpenLogs => .OpenLogs,
+        .Quit => .Quit,
+    }
+}
+
+priv fn hex_status_line(h: hexstream.HexHealthStatus) -> str {
+    if !h.hex_running {
+        return "Not running"
+    }
+    if h.active_meeting_id.len() > 0u64 {
+        return "Recording (${h.active_meeting_id})"
+    }
+    if h.model_loaded {
+        if h.model_name.len() > 0u64 {
+            return "Ready · ${h.model_name}"
+        }
+        return "Ready"
+    }
+    "Running (no model loaded)"
+}
+
+priv fn short_server_label(url: str) -> str {
+    if url.len() == 0u64 {
+        return "Not paired"
+    }
+    let clean = url.replace("https://", "").replace("http://", "")
+    hexstream.trim_end_byte(clean, '/')
+}
+
+priv fn draw_header(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
+    let vis = derive_visual_state(s.live)
+    v.row("hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.row("hdr_left", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            ui.kit.badge(mut v, "state_badge", vis.label(), vis.badge_tone(), theme)
+            v.label("v${hexstream.VERSION}")
+        }
+        match s.update_state {
+            .Available { version, .. } => {
+                ui.kit.button(
+                    mut v,
+                    "upd_pill",
+                    "Update $version",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                    theme,
+                    .ApplyUpdate,
+                )
+            },
+            .Checking => v.label("Checking..."),
+            .Updating => v.label("Updating..."),
+            .UpToDate => v.label("Up to date"),
+            .Failed { .. } => v.label("Update failed"),
+            .Idle => (),
+        }
+    }
+}
+
+priv fn draw_hex_row(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
+    ui.kit.card_toned(mut v, "hex_card", .Elevated, theme) { mut v =>
+        v.col("hex_col", ui.Box { gap: 4.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "hex_hdr", "Blood Hex", theme)
+            v.label(hex_status_line(s.live.hex_health))
+            if s.live.hex_health.hex_version.len() > 0u64 {
+                v.label("API ${s.live.hex_health.hex_version}")
+            }
+        }
+    }
+}
+
+priv fn draw_bridge_row(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
+    let srv = short_server_label(s.live.server_url)
+    let filter_lbl = s.live.channel_filter.as_str()
+    ui.kit.card_toned(mut v, "srv_card", .Default, theme) { mut v =>
+        v.col("srv_col", ui.Box { gap: 4.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "srv_hdr", "Bridge · $filter_lbl", theme)
+            v.label(srv)
+            if s.live.outbox_len > 0u64 {
+                v.label("Outbox pending: ${s.live.outbox_len}")
+            }
+            if s.live.last_heartbeat_err.len() > 0u64 {
+                v.label(s.live.last_heartbeat_err)
+            } else if s.status_note.len() > 0u64 {
+                v.label(s.status_note)
+            }
+        }
+    }
+}
+
+priv fn draw_actions(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
+    let pause_lbl = if s.live.paused { "Resume" } else { "Pause" }
+    let sm_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
+    let sm_ghost = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }
+    v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("act_row1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+            ui.kit.switch_compact(mut v, "login_sw", "Start at Login", s.login_enabled, .ToggleLogin, theme)
+            ui.kit.button(mut v, "btn_logs", "Logs", sm_ghost, theme, .OpenLogs)
+        }
+        v.row("act_row2", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            ui.kit.button(mut v, "btn_pause", pause_lbl, sm_sec, theme, .PauseResume)
+            ui.kit.button(mut v, "btn_restart", "Restart", sm_sec, theme, .RestartBridge)
+            ui.kit.button(mut v, "btn_upd", "Updates", sm_ghost, theme, .ManualUpdateCheck)
+            ui.kit.button(
+                mut v,
+                "btn_quit",
+                "Quit",
+                ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
+                theme,
+                .Quit,
+            )
+        }
+    }
+}
+
+/// Renders the compact Blood `pkg/ui` dark popover panel (~308x268 pt).
+pub fn draw_popover(s: TrayState, mut v: ui.View<TrayMsg>) {
+    let theme = ui.tokens.Theme.Dark
+    let tok = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(tok.bg), pad: ui.Insets.all(12.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.on_key(.Escape, ui.Mods {}, .DismissPopover)
+        draw_header(s, theme, mut v)
+        draw_hex_row(s, theme, mut v)
+        draw_bridge_row(s, theme, mut v)
+        ui.kit.divider_h(mut v, "div", theme)
+        draw_actions(s, theme, mut v)
+    }
+}

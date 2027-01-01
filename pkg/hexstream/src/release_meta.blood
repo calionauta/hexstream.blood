@@ -1,0 +1,238 @@
+namespace hexstream
+
+pub const DEFAULT_GITHUB_REPO: str = "calionauta/hexstream.blood"
+pub const DEFAULT_GITHUB_API_BASE: str = "https://api.github.com"
+pub const SHA256SUMS_FILENAME: str = "SHA256SUMS.txt"
+
+/// Native release targets published by Blood `0.0.28` CI runners.
+@derive(Eq, Show, Copy)
+pub enum ReleaseTarget {
+    MacOsArm64,
+    LinuxX86_64,
+    LinuxArm64,
+}
+
+pub fn ReleaseTarget.target_triple(t: ReleaseTarget) -> str {
+    match t {
+        .MacOsArm64 => "aarch64-apple-darwin",
+        .LinuxX86_64 => "x86_64-unknown-linux-gnu",
+        .LinuxArm64 => "aarch64-unknown-linux-gnu",
+    }
+}
+
+pub fn ReleaseTarget.asset_filename(t: ReleaseTarget) -> str {
+    "hexstream-${t.target_triple()}.tar.gz"
+}
+
+pub fn ReleaseTarget.includes_tray(t: ReleaseTarget) -> bool {
+    t == .MacOsArm64
+}
+
+/// Maps normalized OS and machine architecture names to a published release target.
+pub fn ReleaseTarget.from_os_arch(os_name: str, arch: str) -> Result<ReleaseTarget, str> {
+    let os_lo = os_name.trim().lower()
+    let arch_lo = arch.trim().lower()
+    let is_arm = arch_lo == "arm64" || arch_lo == "aarch64"
+    let is_x64 = arch_lo == "x86_64" || arch_lo == "amd64"
+    if os_lo == "macos" || os_lo == "darwin" {
+        if is_arm {
+            return .Ok(.MacOsArm64)
+        }
+        if is_x64 {
+            return .Err("macOS x86_64 prebuilt binaries are unavailable (Blood 0.0.28 only publishes macos-arm64)")
+        }
+        return .Err("unsupported macOS architecture '$arch'")
+    }
+    if os_lo == "linux" {
+        if is_x64 {
+            return .Ok(.LinuxX86_64)
+        }
+        if is_arm {
+            return .Ok(.LinuxArm64)
+        }
+        return .Err("unsupported Linux architecture '$arch'")
+    }
+    .Err("unsupported platform '$os_name/$arch'")
+}
+
+/// Parsed metadata for the latest published GitHub release matching a target.
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    pub tag: str,
+    pub version: str,
+    pub asset_name: str,
+    pub asset_url: str,
+    pub checksums_url: str,
+    pub html_url: str,
+}
+
+/// Strips a single leading `v` or `V` prefix from a release tag to obtain a SemVer string.
+pub fn strip_version_tag_prefix(tag: str) -> str {
+    let trimmed = tag.trim()
+    if trimmed.starts_with("v") || trimmed.starts_with("V") {
+        let raw = std.bytes.of_str(trimmed)
+        match try std.text.from_utf8_slice(raw.view_of()[1u64..raw.len()]) {
+            .Ok(rest) => return rest,
+            .Err(_) => (),
+        }
+    }
+    trimmed
+}
+
+priv fn validate_release_asset_url(url: str) -> bool {
+    let lo = url.lower()
+    if lo.starts_with("https://") {
+        return true
+    }
+    lo.starts_with("http://127.0.0.1") || lo.starts_with("http://localhost")
+}
+
+/// Parses a GitHub `GET /repos/<owner>/<repo>/releases/latest` JSON payload for `target`.
+pub fn parse_github_latest_release(
+    json: str,
+    target: ReleaseTarget,
+) -> ReleaseInfo fails { ParseError } {
+    let root = match try std.json.Value.parse(json) {
+        .Ok(v) => v,
+        .Err(err) => fail ParseError.new("invalid release JSON: $err"),
+    }
+    if !root.is_object() {
+        fail ParseError.new("release JSON must be an object")
+    }
+    let .Some(tag) = get_opt_str(root, "tag_name") else {
+        fail ParseError.new("release JSON missing 'tag_name'")
+    }
+    let version = strip_version_tag_prefix(tag)
+    if version.len() == 0u64 {
+        fail ParseError.new("release tag '$tag' is empty")
+    }
+    let html_url = get_opt_str(root, "html_url") ?? ""
+    let want_asset = target.asset_filename()
+    let asset_url = ""
+    let checksums_url = ""
+    let .Some(assets_val) = root.get_view("assets") else {
+        fail ParseError.new("release JSON missing 'assets' array")
+    }
+    let .List { items } = assets_val else {
+        fail ParseError.new("release JSON 'assets' must be an array")
+    }
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        let item = items[idx]
+        idx = idx + 1u64
+        let .Some(name) = get_opt_str(item, "name") else { continue }
+        let .Some(dl_url) = get_opt_str(item, "browser_download_url") else { continue }
+        if name == want_asset {
+            asset_url = dl_url.clone()
+        } else if name == SHA256SUMS_FILENAME {
+            checksums_url = dl_url.clone()
+        }
+    }
+    if asset_url.len() == 0u64 {
+        fail ParseError.new("release $tag is missing asset '$want_asset'")
+    }
+    if checksums_url.len() == 0u64 {
+        fail ParseError.new("release $tag is missing '$SHA256SUMS_FILENAME'")
+    }
+    if !validate_release_asset_url(asset_url) || !validate_release_asset_url(checksums_url) {
+        fail ParseError.new("release $tag asset URLs must use HTTPS")
+    }
+    ReleaseInfo { tag, version, asset_name: want_asset, asset_url, checksums_url, html_url }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let raw = std.bytes.of_str(s)
+    let vb = raw.view_of()
+    for b in vb {
+        if !is_hex_byte(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_sha256sum_line(line: str, target_filename: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.len() < 66u64 {
+        return .None
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let vb = raw.view_of()
+    let sp = std.bytes.find_byte(vb, 0u64, vb.len(), ' ')
+    if sp != 64u64 {
+        return .None
+    }
+    let .Ok(hash_raw) = try std.text.from_utf8_slice(vb[0u64..64u64]) else { return .None }
+    if !is_valid_sha256_hex(hash_raw) {
+        return .None
+    }
+    let rest_start = std.text.skip_bytes(trimmed, 64u64, |b: u8| b == ' ' || b == '\t' || b == '*')
+    if rest_start >= vb.len() {
+        return .None
+    }
+    let .Ok(name) = try std.text.from_utf8_slice(vb[rest_start..vb.len()]) else { return .None }
+    let clean_name = name.trim()
+    if clean_name == target_filename || clean_name == "./$target_filename" {
+        return .Some(hash_raw.lower())
+    }
+    .None
+}
+
+/// Extracts the lowercase 64-char SHA-256 hex digest for `filename` from a `SHA256SUMS.txt` file.
+pub fn parse_sha256sums(text: str, filename: str) -> Option<str> {
+    for line in text.lines() {
+        if parse_sha256sum_line(line, filename) is .Some(digest) {
+            return .Some(digest)
+        }
+    }
+    .None
+}
+
+/// Detects package-manager or system-owned executable paths where self-update must refuse to run.
+pub fn detect_managed_install_reason(resolved_path: str) -> Option<str> {
+    let p = resolved_path.trim()
+    if p.contains("/Cellar/") || p.contains("/opt/homebrew/") || p.contains("/usr/local/Cellar/") || p.contains("/linuxbrew/") {
+        return .Some("managed by Homebrew — run 'brew upgrade hexstream' instead")
+    }
+    if p.contains("/nix/store/") {
+        return .Some("managed by Nix — update via your Nix configuration instead")
+    }
+    if p.starts_with("/snap/") {
+        return .Some("managed by Snap — run 'snap refresh hexstream' instead")
+    }
+    if p.starts_with("/usr/bin/") || p.starts_with("/bin/") {
+        return .Some("installed in a system directory ($p) — update via your OS package manager")
+    }
+    .None
+}
+
+/// Validates a tar archive entry path and returns the bare binary name if it is safe to extract.
+pub fn safe_release_binary_name(raw_path: str) -> Option<str> {
+    let trimmed = raw_path.trim()
+    if trimmed.len() == 0u64 || trimmed.starts_with("/") || trimmed.contains("\\") {
+        return .None
+    }
+    let clean = if trimmed.starts_with("./") {
+        let raw = std.bytes.of_str(trimmed)
+        match try std.text.from_utf8_slice(raw.view_of()[2u64..raw.len()]) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+    } else {
+        trimmed
+    }
+    if clean.contains("..") || clean.contains("/") {
+        return .None
+    }
+    if clean == "hexstream" || clean == "hexstream-tray" {
+        return .Some(clean)
+    }
+    .None
+}

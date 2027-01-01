@@ -9,6 +9,8 @@ pub struct LocalApiClient {
     pub api: Option<hexstream.LocalApiInfo>,
     pub started_by_bridge: bool,
     pub active_meeting_id: str,
+    pub capabilities_probed_port: u16,
+    pub capabilities_probed_pid: u64,
 }
 
 pub fn LocalApiClient.new(
@@ -22,7 +24,13 @@ pub fn LocalApiClient.new(
         api,
         started_by_bridge: false,
         active_meeting_id: "",
+        capabilities_probed_port: 0u16,
+        capabilities_probed_pid: 0u64,
     }
+}
+
+priv fn local_api_same(a: hexstream.LocalApiInfo, b: hexstream.LocalApiInfo) -> bool {
+    a.port == b.port && a.pid == b.pid && std.Redacted.eq_str(a.token, std.Redacted.expose(b.token))
 }
 
 priv fn local_api_timeout() -> http.ClientTimeout {
@@ -60,6 +68,25 @@ priv fn build_local_request(
     }
 }
 
+priv fn refresh_changed_local_api(
+    mut c: LocalApiClient,
+    prev: hexstream.LocalApiInfo,
+) -> Option<hexstream.LocalApiInfo> needs { std.sys.Fs } {
+    let next_opt = read_local_api(c.data_dir)
+    c.api = next_opt.clone()
+    let .Some(next) = next_opt else {
+        c.capabilities_probed_port = 0u16
+        c.capabilities_probed_pid = 0u64
+        return .None
+    }
+    if local_api_same(prev, next) {
+        return .None
+    }
+    c.capabilities_probed_port = 0u16
+    c.capabilities_probed_pid = 0u64
+    .Some(next)
+}
+
 priv fn execute_local_once(
     mut c: LocalApiClient,
     method: http.Method,
@@ -69,13 +96,14 @@ priv fn execute_local_once(
     if c.api is .None {
         c.api = read_local_api(c.data_dir)
     }
-    let .Some(info) = c.api else {
+    let .Some(info_view) = c.api else {
         fail http.ClientError.Request {
             method,
             url: "http://127.0.0.1$path",
             kind: .Connect { detail: "local-api.json not found" },
         }
     }
+    let info = info_view.clone()
     let req = build_local_request(info, method, path, json_body)?
     let resp_res = try http.Client.execute(req)
     match resp_res {
@@ -83,8 +111,7 @@ priv fn execute_local_once(
             if resp.status != 401u16 {
                 return resp
             }
-            c.api = read_local_api(c.data_dir)
-            let .Some(refreshed) = c.api else {
+            let .Some(refreshed) = refresh_changed_local_api(mut c, info) else {
                 return resp
             }
             let retry_req = build_local_request(refreshed, method, path, json_body)?
@@ -94,8 +121,7 @@ priv fn execute_local_once(
             if !is_retryable_local_error(err) {
                 fail err
             }
-            c.api = read_local_api(c.data_dir)
-            let .Some(refreshed) = c.api else {
+            let .Some(refreshed) = refresh_changed_local_api(mut c, info) else {
                 fail err
             }
             let retry_req = build_local_request(refreshed, method, path, json_body)?
@@ -257,11 +283,18 @@ pub fn LocalApiClient.probe_health_only(
     status
 }
 
-/// Calls `GET /capabilities` to populate optional model/audio track details.
+/// Calls `GET /capabilities` once per `(port, pid)` to populate optional model/audio track details.
 pub fn LocalApiClient.fetch_capabilities(
     mut c: LocalApiClient,
     mut status: hexstream.HexHealthStatus,
 ) needs { http.Client, std.sys.Fs } {
+    if c.api is .Some(info) {
+        if c.capabilities_probed_port == info.port && c.capabilities_probed_pid == info.pid {
+            return
+        }
+        c.capabilities_probed_port = info.port
+        c.capabilities_probed_pid = info.pid
+    }
     if exec_local_opt(mut c, .Get, "/capabilities", .None) is .Ok(resp) {
         if resp.status >= 200u16 && resp.status < 300u16 {
             if (try resp.text()) is .Ok(txt) {

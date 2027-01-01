@@ -1,0 +1,204 @@
+namespace hexstream
+
+/// Live runtime snapshot served over `control.sock` and consumed by `hexstream status` and `hexstream-tray`.
+@derive(Eq, Show)
+pub struct BridgeLiveState {
+    pub bridge_running: bool,
+    pub paused: bool,
+    pub mode: str,
+    pub pid: u64,
+    pub version: str,
+    pub started_at_ms: i64,
+    pub server_url: str,
+    pub device_id: str,
+    pub channel_filter: ChannelFilter,
+    pub connected: bool,
+    pub last_heartbeat_ok_ms: i64,
+    pub last_heartbeat_err: str,
+    pub outbox_len: u64,
+    pub capture_mode: CaptureMode,
+    pub bound_session_id: str,
+    pub hex_health: HexHealthStatus,
+    pub available_update: Option<str>,
+}
+
+pub fn BridgeLiveState.empty(mode: str, pid: u64) -> BridgeLiveState {
+    BridgeLiveState {
+        bridge_running: false,
+        paused: false,
+        mode: mode.clone(),
+        pid,
+        version: VERSION,
+        started_at_ms: 0,
+        server_url: "",
+        device_id: "",
+        channel_filter: .All,
+        connected: false,
+        last_heartbeat_ok_ms: 0,
+        last_heartbeat_err: "",
+        outbox_len: 0u64,
+        capture_mode: .Standby,
+        bound_session_id: "",
+        hex_health: HexHealthStatus.default(.Unknown),
+        available_update: .None,
+    }
+}
+
+/// Returns `true` when any observable UI/status field changed between `prev` and `next`.
+/// Intentionally ignores `last_heartbeat_ok_ms` so healthy 5s heartbeats do not wake the tray UI.
+pub fn BridgeLiveState.observable_changed(prev: BridgeLiveState, next: BridgeLiveState) -> bool {
+    prev.bridge_running != next.bridge_running
+        || prev.paused != next.paused
+        || prev.connected != next.connected
+        || prev.last_heartbeat_err != next.last_heartbeat_err
+        || (prev.outbox_len > 0u64) != (next.outbox_len > 0u64)
+        || prev.outbox_len != next.outbox_len
+        || prev.capture_mode != next.capture_mode
+        || prev.bound_session_id != next.bound_session_id
+        || prev.hex_health != next.hex_health
+        || prev.available_update != next.available_update
+}
+
+priv fn push_live_hex_health(mut ob: std.json.ObjectBuilder, h: HexHealthStatus) {
+    let hob = std.json.object()
+    hob.push("hexRunning", .Bool { value: h.hex_running })
+    hob.push("hexChannel", .Str { value: h.hex_channel.as_str() })
+    hob.push("hexVersion", .Str { value: h.hex_version.clone() })
+    hob.push("modelLoaded", .Bool { value: h.model_loaded })
+    hob.push("modelName", .Str { value: h.model_name.clone() })
+    hob.push("audioTracks", .Str { value: h.audio_tracks.clone() })
+    hob.push("activeMeetingId", .Str { value: h.active_meeting_id.clone() })
+    hob.push("captureMode", .Str { value: h.capture_mode.as_str() })
+    hob.push("lastError", .Str { value: h.last_error.clone() })
+    hob.push("lastCommandId", .Str { value: h.last_command_id.clone() })
+    ob.push("hexHealth", hob.finish())
+}
+
+/// Encodes `BridgeLiveState` as a compact single-line JSON string for `control.sock`.
+pub fn encode_live_status(s: BridgeLiveState) -> str {
+    let ob = std.json.object()
+    ob.push("bridgeRunning", .Bool { value: s.bridge_running })
+    ob.push("paused", .Bool { value: s.paused })
+    ob.push("mode", .Str { value: s.mode.clone() })
+    ob.push("pid", std.json.Value.from_u64(s.pid))
+    ob.push("version", .Str { value: s.version.clone() })
+    ob.push("startedAtMs", std.json.Value.from_i64(s.started_at_ms))
+    ob.push("serverUrl", .Str { value: s.server_url.clone() })
+    ob.push("deviceId", .Str { value: s.device_id.clone() })
+    ob.push("channelFilter", .Str { value: s.channel_filter.as_str() })
+    ob.push("connected", .Bool { value: s.connected })
+    ob.push("lastHeartbeatOkMs", std.json.Value.from_i64(s.last_heartbeat_ok_ms))
+    ob.push("lastHeartbeatErr", .Str { value: s.last_heartbeat_err.clone() })
+    ob.push("outboxLen", std.json.Value.from_u64(s.outbox_len))
+    ob.push("captureMode", .Str { value: s.capture_mode.as_str() })
+    ob.push("boundSessionId", .Str { value: s.bound_session_id.clone() })
+    match s.available_update {
+        .Some(v) => ob.push("availableUpdate", .Str { value: v.clone() }),
+        .None => ob.push("availableUpdate", .Null),
+    }
+    push_live_hex_health(mut ob, s.hex_health)
+    ob.finish().encode()
+}
+
+/// Reads a string field from a JSON object view, falling back when absent or non-string.
+pub fn json_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? fallback,
+        .None => fallback,
+    }
+}
+
+/// Reads a non-empty string field from a JSON object view.
+pub fn json_non_empty_str(v: view std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ls_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn ls_u64(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn ls_i64(v: view std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn parse_hex_channel(raw: str) -> HexChannel {
+    match raw {
+        "dev" => .Dev,
+        "release" => .Release,
+        "hex3" => .Hex3,
+        _ => .Unknown,
+    }
+}
+
+priv fn decode_live_hex_health(root: view std.json.Value) -> HexHealthStatus {
+    let .Some(hv) = root.get_view("hexHealth") else {
+        return HexHealthStatus.default(.Unknown)
+    }
+    HexHealthStatus {
+        hex_running: ls_bool(hv, "hexRunning", false),
+        hex_channel: parse_hex_channel(json_str_or(hv, "hexChannel", "unknown")),
+        hex_version: json_str_or(hv, "hexVersion", ""),
+        model_loaded: ls_bool(hv, "modelLoaded", false),
+        model_name: json_str_or(hv, "modelName", ""),
+        audio_tracks: json_str_or(hv, "audioTracks", ""),
+        active_meeting_id: json_str_or(hv, "activeMeetingId", ""),
+        capture_mode: CaptureMode.from_str(json_str_or(hv, "captureMode", "standby")) ?? .Standby,
+        last_error: json_str_or(hv, "lastError", ""),
+        last_command_id: json_str_or(hv, "lastCommandId", ""),
+    }
+}
+
+/// Decodes a `BridgeLiveState` JSON line received from `control.sock`.
+pub fn decode_live_status(text: str) -> BridgeLiveState fails { ParseError } {
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(err) => fail ParseError.new("invalid live status JSON: $err"),
+    }
+    if !root.is_object() {
+        fail ParseError.new("live status JSON must be an object")
+    }
+    let filter_raw = json_str_or(root, "channelFilter", "all")
+    let channel_filter = match ChannelFilter.from_str(filter_raw) {
+        .Ok(f) => f,
+        .Err(_) => ChannelFilter.All,
+    }
+    let available_update = json_non_empty_str(root, "availableUpdate")
+    BridgeLiveState {
+        bridge_running: ls_bool(root, "bridgeRunning", false),
+        paused: ls_bool(root, "paused", false),
+        mode: json_str_or(root, "mode", "cli"),
+        pid: ls_u64(root, "pid", 0u64),
+        version: json_str_or(root, "version", VERSION),
+        started_at_ms: ls_i64(root, "startedAtMs", 0),
+        server_url: json_str_or(root, "serverUrl", ""),
+        device_id: json_str_or(root, "deviceId", ""),
+        channel_filter,
+        connected: ls_bool(root, "connected", false),
+        last_heartbeat_ok_ms: ls_i64(root, "lastHeartbeatOkMs", 0),
+        last_heartbeat_err: json_str_or(root, "lastHeartbeatErr", ""),
+        outbox_len: ls_u64(root, "outboxLen", 0u64),
+        capture_mode: CaptureMode.from_str(json_str_or(root, "captureMode", "standby")) ?? .Standby,
+        bound_session_id: json_str_or(root, "boundSessionId", ""),
+        hex_health: decode_live_hex_health(root),
+        available_update,
+    }
+}

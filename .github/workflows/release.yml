@@ -1,0 +1,156 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to build (dry-run when not triggered by tag push)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+      - id: ver
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          case "$TAG" in
+            v*) VER="${TAG#v}" ;;
+            *) echo "ERROR: release tag must start with 'v' (got '$TAG')" >&2; exit 1 ;;
+          esac
+          check_eq() {
+            local file="$1" got="$2"
+            if [ "$got" != "$VER" ]; then
+              echo "ERROR: $file has version '$got', expected '$VER' (from tag $TAG)" >&2
+              exit 1
+            fi
+          }
+          check_eq "pkg/hexstream/src/schema.blood" \
+            "$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"/\1/p' pkg/hexstream/src/schema.blood)"
+          for manifest in \
+            pkg/hexstream/package.blood \
+            pkg/hexstream-runtime/package.blood \
+            cmd/hexstream/package.blood \
+            cmd/hexstream-tray/package.blood; do
+            check_eq "$manifest" \
+              "$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest")"
+          done
+          echo "All 5 version declarations match $VER ($TAG)."
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: verify-version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: macos-15
+            blood_arch: macos-arm64
+            target: aarch64-apple-darwin
+            build_tray: true
+            sha_cmd: "shasum -a 256 -c -"
+          - runner: ubuntu-24.04
+            blood_arch: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            build_tray: false
+            sha_cmd: "sha256sum -c -"
+          - runner: ubuntu-24.04-arm
+            blood_arch: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            build_tray: false
+            sha_cmd: "sha256sum -c -"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+      - name: Install blood (from workspace.blood)
+        run: |
+          set -euo pipefail
+          BLOOD_VERSION="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"][^"]*\)".*/\1/p' workspace.blood)"
+          test -n "$BLOOD_VERSION" || { echo "ERROR: missing toolchain in workspace.blood" >&2; exit 1; }
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/blood"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tarball="blood-${BLOOD_VERSION}-${{ matrix.blood_arch }}.tar.gz"
+          base_url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSL -o "$tmp/$tarball" "$base_url/$tarball"
+          curl -fsSL -o "$tmp/SHA256SUMS.txt" "$base_url/SHA256SUMS.txt"
+          entry="$(awk -v f="$tarball" '$2 == f { print }' "$tmp/SHA256SUMS.txt")"
+          test -n "$entry" || { echo "ERROR: $tarball missing from SHA256SUMS.txt" >&2; exit 1; }
+          (cd "$tmp" && printf '%s\n' "$entry" | ${{ matrix.sha_cmd }})
+          tar -xzf "$tmp/$tarball" -C "$HOME/.local/opt/blood"
+          chmod +x "$HOME/.local/opt/blood/blood"
+          ln -sf "$HOME/.local/opt/blood/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build and verify release binaries
+        env:
+          EXPECTED_VER: ${{ needs.verify-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          mkdir -p dist
+          blood build hexstream.cli.main --release -o dist/hexstream
+          chmod +x dist/hexstream
+          got_cli="$(./dist/hexstream --version | awk '{print $2}')"
+          test "$got_cli" = "$EXPECTED_VER" || { echo "ERROR: hexstream --version returned '$got_cli' != '$EXPECTED_VER'" >&2; exit 1; }
+          files="hexstream"
+          if [ "${{ matrix.build_tray }}" = "true" ]; then
+            blood build hexstream.tray.main --release -o dist/hexstream-tray
+            chmod +x dist/hexstream-tray
+            got_tray="$(./dist/hexstream-tray --version | awk '{print $2}')"
+            test "$got_tray" = "$EXPECTED_VER" || { echo "ERROR: hexstream-tray --version returned '$got_tray' != '$EXPECTED_VER'" >&2; exit 1; }
+            codesign --force --sign - dist/hexstream dist/hexstream-tray
+            files="hexstream hexstream-tray"
+          fi
+          COPYFILE_DISABLE=1 tar -C dist -czf "hexstream-${{ matrix.target }}.tar.gz" $files
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: hexstream-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90db75c81e97 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-version.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum hexstream-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" hexstream-*.tar.gz SHA256SUMS.txt --clobber --repo "$REPO"
+          else
+            gh release create "$TAG" hexstream-*.tar.gz SHA256SUMS.txt \
+              --repo "$REPO" \
+              --title "hexstream $TAG" \
+              --generate-notes
+          fi

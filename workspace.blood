@@ -1,5 +1,5 @@
 Workspace {
-    members: ["pkg/hexstream", "pkg/hexstream-runtime", "cmd/hexstream"]
+    members: ["pkg/hexstream", "pkg/hexstream-runtime", "cmd/hexstream", "cmd/hexstream-tray"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }

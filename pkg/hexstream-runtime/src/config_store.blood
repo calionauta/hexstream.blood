@@ -52,6 +52,26 @@ pub fn resolve_state_path(override_path: Option<str>) -> str needs { std.sys.Env
     fail hexstream.ParseError.new("cannot determine state path (set HEXSTREAM_STATE or HOME)")
 }
 
+/// Resolves hexstream's private directory for lock and control socket files.
+/// Follows `--config` / `HEXSTREAM_CONFIG` parent dir so isolated runs never collide.
+pub fn resolve_config_dir(config_override: Option<str>) -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    let cfg_path = resolve_config_path(config_override)?
+    match parent_dir(cfg_path) {
+        .Some(dir) => dir,
+        .None => ".",
+    }
+}
+
+/// Resolves the single-instance kernel lock path (`<config_dir>/bridge.lock`).
+pub fn resolve_lock_path(config_override: Option<str>) -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    join_path(resolve_config_dir(config_override)?, "bridge.lock")
+}
+
+/// Resolves the local mode-`0o600` Unix control socket path (`<config_dir>/control.sock`).
+pub fn resolve_control_sock_path(config_override: Option<str>) -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    join_path(resolve_config_dir(config_override)?, "control.sock")
+}
+
 pub fn encode_bridge_config(cfg: BridgeConfig) -> str {
     let ob = std.json.object()
     ob.push("serverUrl", .Str { value: cfg.server_url.clone() })
@@ -66,13 +86,6 @@ pub fn encode_bridge_config(cfg: BridgeConfig) -> str {
         ob.push("dataDir", .Str { value: dir.clone() })
     }
     ob.finish().encode()
-}
-
-priv fn cfg_str(v: view std.json.Value, key: str, fallback: str) -> str {
-    match v.get_view(key) {
-        .Some(f) => f.as_str() ?? fallback,
-        .None => fallback,
-    }
 }
 
 priv fn cfg_req_str(v: view std.json.Value, key: str) -> str fails { hexstream.ParseError } {
@@ -99,13 +112,13 @@ pub fn decode_bridge_config(text: str) -> BridgeConfig fails { hexstream.ParseEr
     let server_url = cfg_req_str(val, "serverUrl")?
     let device_id = cfg_req_str(val, "deviceId")?
     let token = cfg_req_str(val, "token")?
-    let label = cfg_str(val, "label", "")
-    let policy = cfg_str(val, "policy", "hex_meet")
+    let label = hexstream.json_str_or(val, "label", "")
+    let policy = hexstream.json_str_or(val, "policy", "hex_meet")
     let raw_iv = match val.get_view("heartbeatIntervalMs") {
         .Some(f) => f.as_u64() ?? hexstream.DEFAULT_HEARTBEAT_INTERVAL_MS,
         .None => hexstream.DEFAULT_HEARTBEAT_INTERVAL_MS,
     }
-    let auth_header: hexstream.AuthHeaderKind = match hexstream.AuthHeaderKind.from_str(cfg_str(val, "authHeader", "bearer")) {
+    let auth_header: hexstream.AuthHeaderKind = match hexstream.AuthHeaderKind.from_str(hexstream.json_str_or(val, "authHeader", "bearer")) {
         .Some(k) => k,
         .None => .Bearer,
     }
@@ -113,13 +126,7 @@ pub fn decode_bridge_config(text: str) -> BridgeConfig fails { hexstream.ParseEr
         .Some(f) => f.as_bool() ?? false,
         .None => false,
     }
-    let data_dir: Option<str> = match val.get_view("dataDir") {
-        .Some(f) => match f.as_str() {
-            .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
-            .None => .None,
-        },
-        .None => .None,
-    }
+    let data_dir = hexstream.json_non_empty_str(val, "dataDir")
     BridgeConfig {
         server_url,
         device_id,
