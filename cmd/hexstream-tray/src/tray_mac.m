@@ -220,7 +220,7 @@ static dispatch_source_t install_signal_source(int sig) {
     return src;
 }
 
-static void clear_signal_source(dispatch_source_t *slot, int sig) {
+static void clear_signal_source(dispatch_source_t __strong *slot, int sig) {
     if (slot && *slot) {
         dispatch_source_cancel(*slot);
         *slot = nil;

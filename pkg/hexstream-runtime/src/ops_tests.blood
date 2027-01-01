@@ -210,24 +210,24 @@ priv layer RecordingObserver(
 }
 
 test "ControlSocketServer serves status and show over mode 0600 unix socket" {
-    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.tasks.PoolTasks } {
-        let tmp = std.test.TempDir.with_prefix("hxs-sock")?
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new_in("/tmp", "hs")?
         defer tmp.close_quiet()
-        let sock_path = tmp.join("control.sock")?
+        let sock_path = tmp.join("c.sock")?
         let snap = hexstream.BridgeLiveState.empty("tray", 9001u64)
         snap.bridge_running = true
         snap.connected = true
         snap.channel_filter = .Remote
         let live_box = std.sync.Shared.new_mutex(snap)
         let stop_flag = std.sync.Shared.new_atomic(false)
-        let ready_ch = std.sync.Channel.new<bool>(1u64)
+        let ready_ch = std.sync.Channel.new<str>(1u64)
         let shows = std.sync.Shared.new_atomic(0u64)
         defer std.sync.Shared.release_atomic(move shows)
         defer std.sync.Channel.release(move ready_ch)
         defer std.sync.Shared.release_atomic(move stop_flag)
         defer std.sync.Shared.release_mutex(move live_box)
 
-        let bound_ok = false
+        let bind_err = "no response"
         let mode_ok = false
         let got_opt: Option<hexstream.BridgeLiveState> = .None
         let poked = false
@@ -235,17 +235,20 @@ test "ControlSocketServer serves status and show over mode 0600 unix socket" {
             scope {
                 let server_task = fork {
                     let ready_tx = ready_ch.sink()
-                    if ControlSocketServer.bind(sock_path) is .Ok(srv) {
-                        let _ = ready_tx.try_send(true)
-                        std.sync.Sink.release(move ready_tx)
-                        run_control_socket_loop(move srv, stop_flag.share(), live_box.share())
-                    } else {
-                        let _ = ready_tx.try_send(false)
-                        std.sync.Sink.release(move ready_tx)
+                    match ControlSocketServer.bind(sock_path) {
+                        .Ok(srv) => {
+                            let _ = ready_tx.try_send("")
+                            std.sync.Sink.release(move ready_tx)
+                            run_control_socket_loop(move srv, stop_flag.share(), live_box.share())
+                        },
+                        .Err(err) => {
+                            let _ = ready_tx.try_send(err)
+                            std.sync.Sink.release(move ready_tx)
+                        },
                     }
                 }
-                if (try ready_ch.recv()) is .Ok(ok) {
-                    bound_ok = ok
+                if (try ready_ch.recv()) is .Ok(err) {
+                    bind_err = err
                 }
                 if (try std.sys.Fs.stat(sock_path)) is .Ok(st) {
                     mode_ok = (st.mode & 0o077u16) == 0u16
@@ -257,7 +260,10 @@ test "ControlSocketServer serves status and show over mode 0600 unix socket" {
                 server_task.join_ok()
             }
         }
-        assert bound_ok
+        if bind_err.len() > 0u64 {
+            std.sys.Stdio.eprintln("ControlSocketServer.bind failed ($sock_path): $bind_err")
+        }
+        assert bind_err.len() == 0u64
         assert mode_ok
         let got = got_opt.get()?
         assert got.bridge_running
