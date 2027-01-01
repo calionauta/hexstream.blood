@@ -1,6 +1,6 @@
 Package {
     name: "hexstream.tray"
-    version: "0.2.2"
+    version: "0.3.0"
     entry: "hexstream.tray.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

@@ -1,0 +1,228 @@
+namespace hexstream.runtime
+
+pub const MAX_ACTIVE_ARCHIVE_SESSIONS: u64 = 64u64
+
+/// Expands a leading `~` or `~/` path prefix using `$HOME`.
+pub fn expand_tilde_path(raw: str) -> str needs { std.sys.Env } {
+    let trimmed = raw.trim()
+    if trimmed == "~" {
+        return env_opt("HOME") ?? trimmed
+    }
+    if (try std.text.strip_prefix(trimmed, "~/")) is .Ok(rest) {
+        if env_opt("HOME") is .Some(home) {
+            return join_path(home, rest)
+        }
+    }
+    trimmed
+}
+
+/// Resolves the default opt-in archive directory (`<config_dir>/archive`).
+pub fn resolve_default_archive_dir(config_override: Option<str>) -> str needs { std.sys.Env } {
+    match try resolve_config_dir(config_override) {
+        .Ok(dir) => join_path(dir, "archive"),
+        .Err(_) => "",
+    }
+}
+
+priv struct ActiveArchiveSession {
+    key: str,
+    md_path: str,
+    ndjson_path: str,
+    meta: hexstream.ArchiveMetadata,
+}
+
+/// Incremental, crash-safe local transcript archiver writing mode-`0o600` Markdown and/or NDJSON files.
+pub struct TranscriptArchiver {
+    pub config: hexstream.ResolvedArchiveConfig,
+    sessions: Vec<ActiveArchiveSession>,
+}
+
+/// Builds a `TranscriptArchiver` from optional `config.json` settings, CLI overrides, and `--only`.
+pub fn TranscriptArchiver.from_config(
+    base: Option<hexstream.ArchiveConfig>,
+    overrides: hexstream.ArchiveOverrides,
+    inherited_channels: hexstream.ChannelFilter,
+    config_override: Option<str>,
+) -> TranscriptArchiver needs { std.sys.Env } fails { hexstream.ParseError } {
+    let default_dir = resolve_default_archive_dir(config_override)
+    let resolved = hexstream.resolve_archive_config(base, overrides, inherited_channels, default_dir)?
+    if resolved.enabled {
+        resolved.dir = expand_tilde_path(resolved.dir)
+        if resolved.dir.len() == 0u64 {
+            fail hexstream.ParseError.new("archive enabled but archive directory is empty")
+        }
+    }
+    TranscriptArchiver { config: resolved, sessions: [] }
+}
+
+/// Builds a `TranscriptArchiver` from an already-validated `ResolvedArchiveConfig`.
+pub fn TranscriptArchiver.from_resolved(resolved: hexstream.ResolvedArchiveConfig) -> TranscriptArchiver {
+    TranscriptArchiver { config: resolved.clone(), sessions: [] }
+}
+
+pub fn TranscriptArchiver.is_enabled(a: TranscriptArchiver) -> bool {
+    a.config.enabled
+}
+
+pub fn TranscriptArchiver.allows_utterance(a: TranscriptArchiver, u: hexstream.Utterance) -> bool {
+    a.config.enabled
+        && u.is_final
+        && a.config.channels.allows_role(u.role)
+        && !hexstream.should_ignore_session(u.session_id, a.config.ignore_prefixes)
+}
+
+priv fn write_all_at(
+    fd: std.os.Fd,
+    start_offset: u64,
+    data: [u8],
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, hexstream.ParseError } {
+    let written: u64 = 0u64
+    while written < data.len() {
+        let n = std.sys.Fs.write_at(fd, start_offset + written, data[written..data.len()])?
+        if n == 0u64 {
+            fail hexstream.ParseError.new("short write appending archive file '$path'")
+        }
+        written += n
+    }
+}
+
+priv fn append_durable_private(
+    path: str,
+    header: str,
+    line: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, hexstream.ParseError } {
+    if (try std.sys.Fs.read_link(path)) is .Ok(_) {
+        fail hexstream.ParseError.new("refusing to write archive through symlink '$path'")
+    }
+    let parent_opt = parent_dir(path)
+    if parent_opt is .Some(parent) {
+        ensure_private_dir(parent)?
+    }
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNoFollow, 0o600u32)?
+    let created = false
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .File {
+            fail hexstream.ParseError.new("archive target is not a regular file: '$path'")
+        }
+        if (st.mode & 0o077u16) != 0u16 {
+            std.sys.set_file_mode(fd, 0o600u32)?
+        }
+        created = st.len == 0u64
+        let payload = if created { "$header$line" } else { line.clone() }
+        write_all_at(fd, st.len, std.bytes.of_str(payload).view_of(), path)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if created {
+        if parent_opt is .Some(parent) {
+            match try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn find_session_index(a: TranscriptArchiver, key: str) -> Option<u64> {
+    for i in 0u64..a.sessions.len() {
+        if a.sessions[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn evict_oldest_session_if_full(mut a: TranscriptArchiver) {
+    if a.sessions.len() < MAX_ACTIVE_ARCHIVE_SESSIONS {
+        return
+    }
+    let kept: Vec<ActiveArchiveSession> = []
+    for i in 1u64..a.sessions.len() {
+        kept.push(a.sessions[i].clone())
+    }
+    a.sessions = kept
+}
+
+priv fn prepare_session(
+    a: TranscriptArchiver,
+    key: str,
+    u: hexstream.Utterance,
+    model_name: str,
+) -> ActiveArchiveSession fails { hexstream.ParseError } {
+    let stem = hexstream.render_archive_stem(
+        a.config.template,
+        u.emitted_at_ms,
+        u.session_id,
+        u.meeting_id,
+    )?
+    let md_path = hexstream.resolve_archive_file_path(a.config.dir, stem, "md")?
+    let ndjson_path = hexstream.resolve_archive_file_path(a.config.dir, stem, "ndjson")?
+    let (_, _, iso_date) = hexstream.format_utc_date_time(u.emitted_at_ms)
+    let meta = hexstream.ArchiveMetadata {
+        date: iso_date,
+        session_id: u.session_id.clone(),
+        meeting_id: u.meeting_id.clone(),
+        channel: a.config.channels,
+        model: model_name.clone(),
+    }
+    ActiveArchiveSession { key: key.clone(), md_path, ndjson_path, meta }
+}
+
+priv fn write_session_utterance(
+    fmt: hexstream.ArchiveFormat,
+    sess: ActiveArchiveSession,
+    u: hexstream.Utterance,
+) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        if fmt.writes_md() {
+            append_durable_private(
+                sess.md_path,
+                hexstream.format_archive_md_header(sess.meta),
+                hexstream.format_archive_md_utterance(u),
+            )?
+        }
+        if fmt.writes_ndjson() {
+            append_durable_private(
+                sess.ndjson_path,
+                hexstream.format_archive_ndjson_header(sess.meta),
+                hexstream.format_archive_ndjson_utterance(u),
+            )?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path, .. } => .Err("archive io error ($kind) at $path"),
+        hexstream.ParseError { message } => .Err(message),
+    }
+}
+
+/// Appends one final utterance durably to the configured local archive file(s).
+/// Returns `.Ok(true)` when written, or `.Ok(false)` when disabled/filtered/ignored.
+pub fn TranscriptArchiver.record_utterance(
+    mut a: TranscriptArchiver,
+    u: hexstream.Utterance,
+    model_name: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if !a.allows_utterance(u) {
+        return .Ok(false)
+    }
+    let key = if u.session_id.trim().len() > 0u64 {
+        u.session_id.clone()
+    } else {
+        u.meeting_id.clone()
+    }
+    if find_session_index(a, key) is .Some(idx) {
+        write_session_utterance(a.config.format, a.sessions[idx], u)?
+        return .Ok(true)
+    }
+    let sess = match try prepare_session(a, key, u, model_name) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.message),
+    }
+    write_session_utterance(a.config.format, sess, u)?
+    evict_oldest_session_if_full(mut a)
+    a.sessions.push(sess)
+    .Ok(true)
+}

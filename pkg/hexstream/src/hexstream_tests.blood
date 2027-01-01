@@ -404,4 +404,189 @@ test "BridgeLiveState JSON round-trip and observable change detection" {
     let paused = base.clone()
     paused.paused = true
     assert BridgeLiveState.observable_changed(base, paused)
+
+    let archived = base.clone()
+    archived.archive_enabled = true
+    archived.archive_dir = "/home/alice/.config/hexstream/archive"
+    assert BridgeLiveState.observable_changed(base, archived)
+    let archived_dec = decode_live_status(encode_live_status(archived))?
+    assert archived_dec == archived
+
+    // Backward-compatible decode when archive fields are absent.
+    let legacy = decode_live_status(r#"{"bridgeRunning":true,"mode":"cli","pid":1}"#)?
+    assert !legacy.archive_enabled
+    assert legacy.archive_dir == ""
 }
+
+test "ArchiveFormat and archive config JSON codec validate fields and round-trip" {
+    assert ArchiveFormat.from_str("md") == .Ok(.Md)
+    assert ArchiveFormat.from_str("NDJSON") == .Ok(.Ndjson)
+    assert ArchiveFormat.from_str("both") == .Ok(.Both)
+    assert ArchiveFormat.from_str("txt") is .Err(_)
+    assert ArchiveFormat.Md.as_str() == "md"
+    assert ArchiveFormat.Ndjson.as_str() == "ndjson"
+    assert ArchiveFormat.Both.as_str() == "both"
+    assert ArchiveFormat.Md.writes_md() && !ArchiveFormat.Md.writes_ndjson()
+    assert !ArchiveFormat.Ndjson.writes_md() && ArchiveFormat.Ndjson.writes_ndjson()
+    assert ArchiveFormat.Both.writes_md() && ArchiveFormat.Both.writes_ndjson()
+
+    let cfg = ArchiveConfig {
+        enabled: true,
+        dir: "~/.config/hexstream/archive",
+        format: .Both,
+        template: "{date}_{time}_{session}",
+        ignore_prefixes: ["txtest_", "demo_"],
+        channels: .Some(.Remote),
+    }
+    let decoded = decode_archive_config_value(encode_archive_config_value(cfg))?
+    assert decoded == cfg
+
+    let no_ch = ArchiveConfig {
+        enabled: false,
+        dir: "",
+        format: .Md,
+        template: DEFAULT_ARCHIVE_TEMPLATE,
+        ignore_prefixes: [],
+        channels: .None,
+    }
+    let no_ch_val = encode_archive_config_value(no_ch)
+    assert no_ch_val.get_view("channels") is .None
+    assert decode_archive_config_value(no_ch_val)? == no_ch
+
+    assert (try decode_archive_config_value(std.json.Value.parse("[]")?)) is .Err(_)
+    assert (try decode_archive_config_value(std.json.Value.parse(r#"{"enabled":"yes"}"#)?)) is .Err(_)
+    assert (try decode_archive_config_value(std.json.Value.parse(r#"{"format":"xml"}"#)?)) is .Err(_)
+    assert (try decode_archive_config_value(std.json.Value.parse(r#"{"channels":"invalid"}"#)?)) is .Err(_)
+    assert (try decode_archive_config_value(std.json.Value.parse(r#"{"template":"../escape"}"#)?)) is .Err(_)
+    assert (try decode_archive_config_value(std.json.Value.parse(r#"{"ignorePrefixes":"not-array"}"#)?)) is .Err(_)
+    assert (try decode_archive_config_value(std.json.Value.parse(r#"{"ignorePrefixes":[42]}"#)?)) is .Err(_)
+}
+
+test "resolve_archive_config handles default OFF, CLI overrides, and inherited channel filter" {
+    let off = resolve_archive_config(.None, ArchiveOverrides {}, .Remote, "/default/archive")?
+    assert !off.enabled
+    assert off.dir == ""
+    assert off.format == .Md
+    assert off.template == DEFAULT_ARCHIVE_TEMPLATE
+    assert off.channels == .Remote
+
+    let ov_enable = ArchiveOverrides {
+        dir: .Some("/tmp/custom-archive"),
+        format: .Some(.Both),
+        template: .Some("{date}_{session}"),
+        ignore_prefixes: ["demo_"],
+        channels: .Some(.Local),
+    }
+    let on = resolve_archive_config(
+        .Some(ArchiveConfig {
+            enabled: false,
+            dir: "/cfg/archive",
+            format: .Md,
+            template: "{date}_{time}_{session}",
+            ignore_prefixes: ["txtest_"],
+            channels: .Some(.Remote),
+        }),
+        ov_enable,
+        .Remote,
+        "/default/archive",
+    )?
+    assert on.enabled
+    assert on.dir == "/tmp/custom-archive"
+    assert on.format == .Both
+    assert on.template == "{date}_{session}"
+    assert on.ignore_prefixes.len() == 1u64
+    assert on.ignore_prefixes[0u64] == "demo_"
+    assert on.channels == .Local
+
+    let inherited = resolve_archive_config(
+        .Some(ArchiveConfig { enabled: true, dir: "" }),
+        ArchiveOverrides {},
+        .Remote,
+        "/fallback/archive",
+    )?
+    assert inherited.enabled
+    assert inherited.dir == "/fallback/archive"
+    assert inherited.channels == .Remote
+
+    assert (try resolve_archive_config(.None, ArchiveOverrides { template: .Some("../bad") }, .All, "/d")) is .Err(_)
+}
+
+test "archive UTC formatting, sanitization, path traversal guards, and prefix ignore work deterministically" {
+    let (d0, t0, iso0) = format_utc_date_time(0)
+    assert d0 == "1970-01-01"
+    assert t0 == "00-00-00"
+    assert iso0 == "1970-01-01T00:00:00Z"
+
+    // 2024-02-29T23:59:58Z = 1709251198000 ms
+    let (dl, tl, isol) = format_utc_date_time(1_709_251_198_000)
+    assert dl == "2024-02-29"
+    assert tl == "23-59-58"
+    assert isol == "2024-02-29T23:59:58Z"
+
+    // 2027-01-01T00:00:00Z = 1798761600000 ms
+    let (d27, t27, _) = format_utc_date_time(1_798_761_600_000)
+    assert d27 == "2027-01-01"
+    assert t27 == "00-00-00"
+
+    assert validate_archive_template("{date}_{time}_{session}")? == "{date}_{time}_{session}"
+    assert (try validate_archive_template("")) is .Err(_)
+    assert (try validate_archive_template(".hidden")) is .Err(_)
+    assert (try validate_archive_template("../escape")) is .Err(_)
+    assert (try validate_archive_template("sub/file")) is .Err(_)
+    assert (try validate_archive_template("sub\\file")) is .Err(_)
+    assert (try validate_archive_template("bad\nname")) is .Err(_)
+
+    assert sanitize_path_segment("../../etc/passwd") == "etc_passwd"
+    assert sanitize_path_segment("a/b\\c") == "a_b_c"
+    assert sanitize_path_segment("..") == "session"
+    assert sanitize_path_segment(".hidden") == "hidden"
+
+    let stem = render_archive_stem("{date}_{time}_{session}", 1_798_761_600_000, "../../etc/passwd", "mtg_1")?
+    assert stem == "2027-01-01_00-00-00_etc_passwd"
+    let p = resolve_archive_file_path("/tmp/arch/", stem, "md")?
+    assert p == "/tmp/arch/2027-01-01_00-00-00_etc_passwd.md"
+
+    assert (try resolve_archive_file_path("/tmp/arch", "../escape", "md")) is .Err(_)
+    assert (try resolve_archive_file_path("/tmp/arch", "a/b", "md")) is .Err(_)
+    assert (try resolve_archive_file_path("/tmp/arch", "a\\b", "md")) is .Err(_)
+    assert (try resolve_archive_file_path("/tmp/arch", ".dot", "md")) is .Err(_)
+    assert (try resolve_archive_file_path("/tmp/arch", "ok", "txt")) is .Err(_)
+
+    assert should_ignore_session("txtest_123", ["txtest_", "demo_", ""])
+    assert should_ignore_session("demo_abc", ["txtest_", "demo_"])
+    assert !should_ignore_session("prod_123", ["txtest_", "demo_", ""])
+    assert !should_ignore_session("anything", [""])
+}
+
+test "archive Markdown and NDJSON formatters emit expected headers and utterance lines" {
+    let meta = ArchiveMetadata {
+        date: "2027-01-01T00:00:00Z",
+        session_id: "ses_1",
+        meeting_id: "mtg_1",
+        channel: .Remote,
+        model: "parakeet-v3",
+    }
+    let md_hdr = format_archive_md_header(meta)
+    assert md_hdr.contains("date: \"2027-01-01T00:00:00Z\"")
+    assert md_hdr.contains("sessionId: \"ses_1\"")
+    assert md_hdr.contains("meetingId: \"mtg_1\"")
+    assert md_hdr.contains("channel: \"remote\"")
+    assert md_hdr.contains("model: \"parakeet-v3\"")
+
+    let chunk = parse_raw_chunk(r#"{"source":"system","start_ms":12000,"end_ms":15000,"text":"Hello\nthere","speaker":"s1"}"#)?
+    let u = build_utterance("mtg_1", "ses_1", 1u64, 1u64, chunk, 1_798_761_600_000)
+    let md_line = format_archive_md_utterance(u)
+    assert md_line == "- [00:00:12] **remote (s1):** Hello there\n"
+
+    let nd_hdr = std.json.Value.parse(format_archive_ndjson_header(meta))?
+    assert nd_hdr.get_view("type").get()?.as_str().get()? == "session.meta"
+    assert nd_hdr.get_view("sessionId").get()?.as_str().get()? == "ses_1"
+    assert nd_hdr.get_view("meetingId").get()?.as_str().get()? == "mtg_1"
+    assert nd_hdr.get_view("channel").get()?.as_str().get()? == "remote"
+    assert nd_hdr.get_view("model").get()?.as_str().get()? == "parakeet-v3"
+
+    let nd_line = std.json.Value.parse(format_archive_ndjson_utterance(u))?
+    assert nd_line.get_view("type").get()?.as_str().get()? == "utterance"
+    assert nd_line.get_view("text").get()?.as_str().get()? == "Hello\nthere"
+}
+

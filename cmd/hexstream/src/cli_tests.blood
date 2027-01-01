@@ -110,3 +110,40 @@ test "parse_args supports service and update commands and rejects invalid flags"
     assert parse_args(["update", "-q"])? is .Update { check_only: false, quiet: true, restart: false }
     assert (try parse_args(["update", "--nope"])) is .Err(_)
 }
+
+test "parse_args supports archive flags across run, push, serve, watch, and service and rejects invalid values" {
+    let run_cmd = parse_args([
+        "run",
+        "--only", "remote",
+        "--archive-dir", "/tmp/arch",
+        "--archive-format", "both",
+        "--archive-template", "{date}_{session}",
+        "--archive-ignore-prefix", "txtest_",
+        "--archive-ignore-prefix", "demo_",
+        "--archive-channels", "all",
+    ])?
+    if run_cmd is .Run { archive, .. } {
+        assert archive.dir == .Some("/tmp/arch")
+        assert archive.format == .Some(.Both)
+        assert archive.template == .Some("{date}_{session}")
+        assert archive.ignore_prefixes.len() == 2u64
+        assert archive.ignore_prefixes[0u64] == "txtest_"
+        assert archive.ignore_prefixes[1u64] == "demo_"
+        assert archive.channels == .Some(.All)
+    } else {
+        assert false
+    }
+
+    assert parse_args(["push", "--archive-dir", "/tmp/a", "--archive-format", "ndjson"])? is .Push { .. }
+    assert parse_args(["serve", "--archive-dir", "/tmp/a", "--archive-channels", "local"])? is .Serve { .. }
+    assert parse_args(["watch", "--archive-dir", "/tmp/a", "--archive-ignore-prefix", "tmp_"])? is .Watch { .. }
+    assert parse_args(["service", "install", "--archive-dir", "/tmp/a", "--archive-format", "md"])? is .Service { .. }
+
+    assert (try parse_args(["run", "--archive-dir", "   "])) is .Err(_)
+    assert (try parse_args(["run", "--archive-dir"])) is .Err(_)
+    assert (try parse_args(["run", "--archive-format", "txt"])) is .Err(_)
+    assert (try parse_args(["run", "--archive-template", "../bad"])) is .Err(_)
+    assert (try parse_args(["run", "--archive-ignore-prefix", ""])) is .Err(_)
+    assert (try parse_args(["run", "--archive-channels", "both"])) is .Err(_)
+}
+

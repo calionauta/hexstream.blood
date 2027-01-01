@@ -1,0 +1,492 @@
+namespace hexstream
+
+pub const DEFAULT_ARCHIVE_TEMPLATE: str = "{date}_{time}_{session}"
+pub const MAX_ARCHIVE_SEGMENT_BYTES: u64 = 120u64
+pub const MAX_ARCHIVE_STEM_BYTES: u64 = 160u64
+priv const MAX_CLAMPED_EPOCH_MS: i64 = 9_000_000_000_000
+
+/// Output file format for opt-in local transcript archiving.
+@derive(Eq, Show, Copy)
+pub enum ArchiveFormat {
+    Md,
+    Ndjson,
+    Both,
+}
+
+pub fn ArchiveFormat.as_str(f: ArchiveFormat) -> str {
+    match f {
+        .Md => "md",
+        .Ndjson => "ndjson",
+        .Both => "both",
+    }
+}
+
+pub fn ArchiveFormat.from_str(raw: str) -> Result<ArchiveFormat, str> {
+    match raw.trim().lower() {
+        "md" => .Ok(.Md),
+        "ndjson" => .Ok(.Ndjson),
+        "both" => .Ok(.Both),
+        other => .Err("invalid archive format '$other' (expected md, ndjson, or both)"),
+    }
+}
+
+pub fn ArchiveFormat.writes_md(f: ArchiveFormat) -> bool {
+    f == .Md || f == .Both
+}
+
+pub fn ArchiveFormat.writes_ndjson(f: ArchiveFormat) -> bool {
+    f == .Ndjson || f == .Both
+}
+
+/// Optional `archive` block stored inside `~/.config/hexstream/config.json`.
+@derive(Eq, Show)
+pub struct ArchiveConfig {
+    pub enabled: bool = false,
+    pub dir: str = "",
+    pub format: ArchiveFormat = .Md,
+    pub template: str = DEFAULT_ARCHIVE_TEMPLATE,
+    pub ignore_prefixes: Vec<str> = [],
+    pub channels: Option<ChannelFilter> = .None,
+}
+
+/// CLI flag overrides applied on top of `ArchiveConfig` from `config.json`.
+@derive(Eq, Show)
+pub struct ArchiveOverrides {
+    pub dir: Option<str> = .None,
+    pub format: Option<ArchiveFormat> = .None,
+    pub template: Option<str> = .None,
+    pub ignore_prefixes: Vec<str> = [],
+    pub channels: Option<ChannelFilter> = .None,
+}
+
+/// Effective resolved archiving settings after merging config, CLI overrides, and inherited `--only`.
+@derive(Eq, Show)
+pub struct ResolvedArchiveConfig {
+    pub enabled: bool,
+    pub dir: str,
+    pub format: ArchiveFormat,
+    pub template: str,
+    pub ignore_prefixes: Vec<str>,
+    pub channels: ChannelFilter,
+}
+
+/// Session metadata header written once when an archive file is created.
+@derive(Eq, Show)
+pub struct ArchiveMetadata {
+    pub date: str,
+    pub session_id: str,
+    pub meeting_id: str,
+    pub channel: ChannelFilter,
+    pub model: str,
+}
+
+priv fn is_ctrl_byte(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7fu8
+}
+
+priv fn is_safe_segment_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn has_ctrl_byte(s: str) -> bool {
+    std.text.find_byte_from(s, 0u64, is_ctrl_byte) is .Some(_)
+}
+
+priv fn strip_ctrl_to_space(raw: str) -> str {
+    let trimmed = raw.trim()
+    if !has_ctrl_byte(trimmed) {
+        return trimmed
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let prev_space = false
+    for i in 0u64..bytes.len() {
+        let b = bytes.byte(i)
+        if is_ctrl_byte(b) {
+            if !prev_space && out.len() > 0u64 {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = b == ' '
+        }
+    }
+    match try out.into_str() {
+        .Ok(s) => s.trim(),
+        .Err(_) => "",
+    }
+}
+
+priv fn escape_yaml_quoted(raw: str) -> str {
+    let clean = strip_ctrl_to_space(raw)
+    let escaped = clean.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+/// Validates an archive filename template (rejects empty, leading `.`, `..`, `/`, `\`, and control bytes).
+pub fn validate_archive_template(raw: str) -> str fails { ParseError } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        fail ParseError.new("archive template must not be empty")
+    }
+    if trimmed.starts_with(".") {
+        fail ParseError.new("archive template must not start with '.'")
+    }
+    if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") {
+        fail ParseError.new("archive template must not contain '..', '/', or '\\'")
+    }
+    if has_ctrl_byte(trimmed) {
+        fail ParseError.new("archive template must not contain control characters")
+    }
+    trimmed
+}
+
+priv fn decode_archive_dir_field(v: view std.json.Value) -> str fails { ParseError } {
+    let .Some(f) = v.get_view("dir") else { return "" }
+    if f is .Null { return "" }
+    let .Some(s) = f.as_str() else {
+        fail ParseError.new("archive.dir must be a string")
+    }
+    s.trim()
+}
+
+priv fn decode_archive_format_field(v: view std.json.Value) -> ArchiveFormat fails { ParseError } {
+    let .Some(f) = v.get_view("format") else { return .Md }
+    if f is .Null { return .Md }
+    let .Some(s) = f.as_str() else {
+        fail ParseError.new("archive.format must be a string")
+    }
+    match ArchiveFormat.from_str(s) {
+        .Ok(fmt) => fmt,
+        .Err(msg) => fail ParseError.new(msg),
+    }
+}
+
+priv fn decode_archive_template_field(v: view std.json.Value) -> str fails { ParseError } {
+    let .Some(f) = v.get_view("template") else { return DEFAULT_ARCHIVE_TEMPLATE }
+    if f is .Null { return DEFAULT_ARCHIVE_TEMPLATE }
+    let .Some(s) = f.as_str() else {
+        fail ParseError.new("archive.template must be a string")
+    }
+    if s.trim().len() == 0u64 {
+        return DEFAULT_ARCHIVE_TEMPLATE
+    }
+    validate_archive_template(s)?
+}
+
+priv fn decode_archive_prefixes_field(v: view std.json.Value) -> Vec<str> fails { ParseError } {
+    let .Some(f) = v.get_view("ignorePrefixes") else { return [] }
+    if f is .Null { return [] }
+    if !f.is_array() {
+        fail ParseError.new("archive.ignorePrefixes must be an array of strings")
+    }
+    let out: Vec<str> = []
+    for i in 0u64..f.len() {
+        let .Some(item) = f.at_view(i) else { continue }
+        let .Some(s) = item.as_str() else {
+            fail ParseError.new("archive.ignorePrefixes entries must be strings")
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn decode_archive_channels_field(v: view std.json.Value) -> Option<ChannelFilter> fails { ParseError } {
+    let .Some(f) = v.get_view("channels") else { return .None }
+    if f is .Null { return .None }
+    let .Some(s) = f.as_str() else {
+        fail ParseError.new("archive.channels must be a string")
+    }
+    if s.trim().len() == 0u64 {
+        return .None
+    }
+    match ChannelFilter.from_str(s) {
+        .Ok(ch) => .Some(ch),
+        .Err(msg) => fail ParseError.new(msg),
+    }
+}
+
+/// Encodes `ArchiveConfig` into a JSON object value for `config.json`.
+pub fn encode_archive_config_value(ac: ArchiveConfig) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("enabled", .Bool { value: ac.enabled })
+    ob.push("dir", .Str { value: ac.dir.clone() })
+    ob.push("format", .Str { value: ac.format.as_str() })
+    ob.push("template", .Str { value: ac.template.clone() })
+    let prefixes: buf<std.json.Value> = std.buf.new()
+    for p in ac.ignore_prefixes {
+        prefixes.push(.Str { value: p.clone() })
+    }
+    ob.push("ignorePrefixes", .List { items: prefixes })
+    if ac.channels is .Some(ch) {
+        ob.push("channels", .Str { value: ch.as_str() })
+    }
+    ob.finish()
+}
+
+/// Decodes and validates an optional `archive` JSON object from `config.json`.
+pub fn decode_archive_config_value(v: view std.json.Value) -> ArchiveConfig fails { ParseError } {
+    if !v.is_object() {
+        fail ParseError.new("config field 'archive' must be an object")
+    }
+    let enabled = match v.get_view("enabled") {
+        .Some(f) => match f.as_bool() {
+            .Some(b) => b,
+            .None => fail ParseError.new("archive.enabled must be a boolean"),
+        },
+        .None => false,
+    }
+    ArchiveConfig {
+        enabled,
+        dir: decode_archive_dir_field(v)?,
+        format: decode_archive_format_field(v)?,
+        template: decode_archive_template_field(v)?,
+        ignore_prefixes: decode_archive_prefixes_field(v)?,
+        channels: decode_archive_channels_field(v)?,
+    }
+}
+
+/// Merges `config.json` archive settings, CLI flag overrides, and inherited bridge `--only`.
+pub fn resolve_archive_config(
+    base: Option<ArchiveConfig>,
+    overrides: ArchiveOverrides,
+    inherited_channels: ChannelFilter,
+    default_dir: str,
+) -> ResolvedArchiveConfig fails { ParseError } {
+    let cfg = base ?? ArchiveConfig {}
+    let enabled = cfg.enabled
+    let dir = cfg.dir.trim()
+    let format = cfg.format
+    let template = if cfg.template.trim().len() > 0u64 {
+        cfg.template.trim()
+    } else {
+        DEFAULT_ARCHIVE_TEMPLATE
+    }
+    let ignore_prefixes = cfg.ignore_prefixes.clone()
+    let channels_opt = cfg.channels
+
+    if overrides.template is .Some(ov_tpl) {
+        template = validate_archive_template(ov_tpl)?
+    }
+    if overrides.dir is .Some(ov_dir) {
+        let trimmed_dir = ov_dir.trim()
+        if trimmed_dir.len() == 0u64 {
+            fail ParseError.new("archive directory must not be empty")
+        }
+        enabled = true
+        dir = trimmed_dir
+    }
+    if overrides.format is .Some(ov_fmt) {
+        format = ov_fmt
+    }
+    if overrides.channels is .Some(ov_ch) {
+        channels_opt = .Some(ov_ch)
+    }
+    if overrides.ignore_prefixes.len() > 0u64 {
+        ignore_prefixes = overrides.ignore_prefixes.clone()
+    }
+    let channels = channels_opt ?? inherited_channels
+    if !enabled {
+        return ResolvedArchiveConfig {
+            enabled: false,
+            dir: "",
+            format,
+            template,
+            ignore_prefixes,
+            channels,
+        }
+    }
+    let valid_tpl = validate_archive_template(template)?
+    let final_dir = if dir.len() > 0u64 { dir } else { default_dir.trim() }
+    if final_dir.len() == 0u64 {
+        fail ParseError.new("archive enabled but archive directory could not be resolved")
+    }
+    ResolvedArchiveConfig {
+        enabled: true,
+        dir: final_dir,
+        format,
+        template: valid_tpl,
+        ignore_prefixes,
+        channels,
+    }
+}
+
+/// Returns `true` when `session_id` starts with any non-empty prefix in `ignore_prefixes`.
+pub fn should_ignore_session(session_id: str, ignore_prefixes: [str]) -> bool {
+    for prefix in ignore_prefixes {
+        if prefix.len() > 0u64 && session_id.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_segment_edges(bytes: [u8]) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end = bytes.len()
+    while start < end && (bytes[start] == '.' || bytes[start] == '_') {
+        start += 1u64
+    }
+    while end > start && (bytes[end - 1u64] == '.' || bytes[end - 1u64] == '_') {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+priv fn sanitize_path_segment_len(raw: str, fallback: str, max_len: u64) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let src = bytes.view_of()
+    let out: Vec<u8> = []
+    out.reserve(src.len())
+    let prev_under = false
+    for i in 0u64..src.len() {
+        let b = src[i]
+        let is_dot_run = b == '.' && ((i > 0u64 && src[i - 1u64] == '.') || (i + 1u64 < src.len() && src[i + 1u64] == '.'))
+        if is_safe_segment_byte(b) && !is_dot_run {
+            out.push(b)
+            prev_under = b == '_'
+        } else if !prev_under {
+            out.push('_')
+            prev_under = true
+        }
+    }
+    let (s0, e0) = trim_segment_edges(out.view_of())
+    let capped_end = if e0 - s0 > max_len { s0 + max_len } else { e0 }
+    let (s1, e1) = trim_segment_edges(out.view_of()[s0..capped_end])
+    if e1 <= s1 {
+        return fallback.clone()
+    }
+    match try std.text.from_utf8_slice(out.view_of()[(s0 + s1)..(s0 + e1)]) {
+        .Ok(clean) => if clean.len() > 0u64 { clean } else { fallback.clone() },
+        .Err(_) => fallback.clone(),
+    }
+}
+
+/// Sanitizes an untrusted identifier into a single safe ASCII filename segment (`[A-Za-z0-9._-]`, no `..`).
+pub fn sanitize_path_segment(raw: str, fallback: str = "session") -> str {
+    sanitize_path_segment_len(raw, fallback, MAX_ARCHIVE_SEGMENT_BYTES)
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+/// Formats Unix epoch milliseconds in UTC as `("YYYY-MM-DD", "HH-MM-SS", "YYYY-MM-DDTHH:MM:SSZ")`.
+pub fn format_utc_date_time(epoch_ms: i64) -> (str, str, str) {
+    let clamped_ms: i64 = if epoch_ms <= 0 {
+        0
+    } else if epoch_ms > MAX_CLAMPED_EPOCH_MS {
+        MAX_CLAMPED_EPOCH_MS
+    } else {
+        epoch_ms
+    }
+    let dt = std.time.utc(std.time.Timestamp { ns: clamped_ms * 1_000_000 })
+    let date_s = std.time.format_date(dt.date)
+    let hh = pad2(dt.time.hour.to_u64())
+    let mm = pad2(dt.time.minute.to_u64())
+    let ss = pad2(dt.time.second.to_u64())
+    (date_s.clone(), "$hh-$mm-$ss", "${date_s}T$hh:$mm:${ss}Z")
+}
+
+/// Renders and sanitizes an archive filename stem from `template` and session metadata.
+pub fn render_archive_stem(
+    template: str,
+    epoch_ms: i64,
+    session_id: str,
+    meeting_id: str,
+) -> str fails { ParseError } {
+    let valid_tpl = validate_archive_template(template)?
+    let (date_s, time_s, _) = format_utc_date_time(epoch_ms)
+    let raw_session = if session_id.trim().len() > 0u64 { session_id } else { meeting_id }
+    let safe_session = sanitize_path_segment(raw_session, "session")
+    let safe_meeting = sanitize_path_segment(meeting_id, "meeting")
+    let rendered = valid_tpl
+        .replace("{date}", date_s)
+        .replace("{time}", time_s)
+        .replace("{session}", safe_session)
+        .replace("{meeting}", safe_meeting)
+    sanitize_path_segment_len(rendered, "transcript", MAX_ARCHIVE_STEM_BYTES)
+}
+
+/// Joins `base_dir`, validated `stem`, and `ext` (`"md"` or `"ndjson"`), enforcing strict containment.
+pub fn resolve_archive_file_path(
+    base_dir: str,
+    stem: str,
+    ext: str,
+) -> str fails { ParseError } {
+    if base_dir.len() == 0u64 || std.text.find_byte_from(base_dir, 0u64, |b: u8| b == 0u8) is .Some(_) {
+        fail ParseError.new("invalid archive base directory")
+    }
+    if ext != "md" && ext != "ndjson" {
+        fail ParseError.new("unsupported archive file extension '$ext'")
+    }
+    if stem.len() == 0u64
+        || stem.starts_with(".")
+        || stem.contains("..")
+        || stem.contains("/")
+        || stem.contains("\\")
+        || has_ctrl_byte(stem)
+    {
+        fail ParseError.new("unsafe archive filename stem '$stem'")
+    }
+    let clean_base = trim_end_byte(base_dir, '/')
+    let leaf = "${stem}.${ext}"
+    let prefix = if clean_base.len() == 0u64 { "/" } else { "$clean_base/" }
+    let full = "$prefix$leaf"
+    if !full.starts_with(prefix) || leaf.contains("/") || leaf.contains("\\") || leaf.contains("..") {
+        fail ParseError.new("archive path escaped base directory")
+    }
+    full
+}
+
+priv fn format_meeting_offset_hms(start_ms: u64) -> str {
+    let total_secs = start_ms / 1_000u64
+    let secs = total_secs % 60u64
+    let mins = (total_secs / 60u64) % 60u64
+    let hrs = total_secs / 3_600u64
+    "${pad2(hrs)}:${pad2(mins)}:${pad2(secs)}"
+}
+
+/// Formats the YAML frontmatter header written once at the top of a Markdown archive file.
+pub fn format_archive_md_header(meta: ArchiveMetadata) -> str {
+    "---\ndate: ${escape_yaml_quoted(meta.date)}\nsessionId: ${escape_yaml_quoted(meta.session_id)}\nmeetingId: ${escape_yaml_quoted(meta.meeting_id)}\nchannel: ${escape_yaml_quoted(meta.channel.as_str())}\nmodel: ${escape_yaml_quoted(meta.model)}\n---\n\n"
+}
+
+/// Formats one final utterance line for Markdown archive append.
+pub fn format_archive_md_utterance(u: Utterance) -> str {
+    let ts = format_meeting_offset_hms(u.start_ms)
+    let speaker_clean = match u.speaker {
+        .Some(sp) => strip_ctrl_to_space(sp),
+        .None => "",
+    }
+    let label = if speaker_clean.len() > 0u64 {
+        "${u.role.as_str()} ($speaker_clean)"
+    } else {
+        u.role.as_str()
+    }
+    let text = strip_ctrl_to_space(u.text)
+    "- [$ts] **$label:** $text\n"
+}
+
+/// Formats the metadata record line written once at the top of an NDJSON archive file.
+pub fn format_archive_ndjson_header(meta: ArchiveMetadata) -> str {
+    let ob = std.json.object()
+    ob.push("type", .Str { value: "session.meta" })
+    ob.push("date", .Str { value: strip_ctrl_to_space(meta.date) })
+    ob.push("sessionId", .Str { value: strip_ctrl_to_space(meta.session_id) })
+    ob.push("meetingId", .Str { value: strip_ctrl_to_space(meta.meeting_id) })
+    ob.push("channel", .Str { value: meta.channel.as_str() })
+    ob.push("model", .Str { value: strip_ctrl_to_space(meta.model) })
+    "${ob.finish().encode()}\n"
+}
+
+/// Formats one final utterance line for NDJSON archive append (reusing wire encoder).
+pub fn format_archive_ndjson_utterance(u: Utterance) -> str {
+    encode_sink_event_ndjson(.Utterance(u.clone()), VERSION)
+}

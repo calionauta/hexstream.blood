@@ -21,6 +21,7 @@ pub struct ServiceOptions {
     pub config_path: Option<str> = .None,
     pub state_path: Option<str> = .None,
     pub data_dir: Option<str> = .None,
+    pub archive: hexstream.ArchiveOverrides = hexstream.ArchiveOverrides {},
 }
 
 /// Resolves the macOS LaunchAgent plist path (`~/Library/LaunchAgents/io.hexstream.bridge.plist`).
@@ -132,6 +133,26 @@ priv fn build_service_args(opts: ServiceOptions, is_tray: bool) -> Vec<str> {
     if opts.data_dir is .Some(p) {
         args.push("--data-dir")
         args.push(p.clone())
+    }
+    if opts.archive.dir is .Some(d) {
+        args.push("--archive-dir")
+        args.push(d.clone())
+    }
+    if opts.archive.format is .Some(fmt) {
+        args.push("--archive-format")
+        args.push(fmt.as_str())
+    }
+    if opts.archive.template is .Some(tpl) {
+        args.push("--archive-template")
+        args.push(tpl.clone())
+    }
+    for prefix in opts.archive.ignore_prefixes {
+        args.push("--archive-ignore-prefix")
+        args.push(prefix.clone())
+    }
+    if opts.archive.channels is .Some(ch) {
+        args.push("--archive-channels")
+        args.push(ch.as_str())
     }
     args
 }

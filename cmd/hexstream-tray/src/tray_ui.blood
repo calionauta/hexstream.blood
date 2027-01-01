@@ -6,6 +6,7 @@ pub const PANEL_CORNER_R: f32 = 16.0
 
 priv const UPDATE_BANNER_EXTRA_H: f32 = 52.0
 priv const OUTBOX_ROW_EXTRA_H: f32 = 24.0
+priv const ARCHIVE_ROW_EXTRA_H: f32 = 24.0
 priv const NOTICE_BOX_EXTRA_H: f32 = 46.0
 priv const DETAIL_FIT_COLS: u64 = 40u64
 priv const NOTICE_FIT_COLS: u64 = 38u64
@@ -198,6 +199,9 @@ pub fn popover_height(s: TrayState) -> f32 {
     }
     if s.live.outbox_len > 0u64 {
         h += OUTBOX_ROW_EXTRA_H
+    }
+    if s.live.archive_enabled {
+        h += ARCHIVE_ROW_EXTRA_H
     }
     if has_notice_callout(s) {
         h += NOTICE_BOX_EXTRA_H
@@ -583,6 +587,14 @@ priv fn draw_hex_section(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) 
     }
 }
 
+priv fn short_archive_label(dir: str) -> str {
+    let trimmed = dir.trim()
+    if trimmed.len() == 0u64 {
+        return "Archive enabled"
+    }
+    ui.tokens.fit("Archive · $trimmed", DETAIL_FIT_COLS - 3u64, .Middle)
+}
+
 priv fn draw_bridge_section(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
     let (stat_txt, stat_col) = bridge_headline(s.live, p)
     let hdr_st = v.style(ui.Style {
@@ -619,6 +631,13 @@ priv fn draw_bridge_section(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg
             v.text("stat", stat_txt, stat_st)
         }
         v.text("detail", short_server_label(s.live.server_url), det_st)
+        if s.live.archive_enabled {
+            v.row("archive_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.system_symbol("ico", "archivebox", 13.0, 11.0, ui.FACE_MEDIUM, .Color { color: p.secondary })
+                v.decorative()
+                v.text("lbl", short_archive_label(s.live.archive_dir), det_st)
+            }
+        }
         if s.live.outbox_len > 0u64 {
             let ob_st = v.style(ui.Style {
                 font: ui.Font.sized(11.0, ui.FACE_MEDIUM),

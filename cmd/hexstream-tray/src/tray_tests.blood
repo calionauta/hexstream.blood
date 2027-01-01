@@ -292,3 +292,52 @@ test "draw_popover interactive controls and Escape shortcut route expected messa
     )
     assert !state.popover_open
 }
+
+test "parse_tray_args parses archive flags and rejects invalid archive values" {
+    let .Ok(opts) = parse_tray_args([
+        "--only", "remote",
+        "--archive-dir", "/tmp/tray-archive",
+        "--archive-format", "both",
+        "--archive-template", "{date}_{time}_{session}",
+        "--archive-ignore-prefix", "txtest_",
+        "--archive-ignore-prefix", "demo_",
+        "--archive-channels", "all",
+    ]) else {
+        assert false
+        return
+    }
+    assert opts.channel_filter == .Remote
+    assert opts.archive.dir == .Some("/tmp/tray-archive")
+    assert opts.archive.format == .Some(.Both)
+    assert opts.archive.template == .Some("{date}_{time}_{session}")
+    assert opts.archive.ignore_prefixes.len() == 2u64
+    assert opts.archive.channels == .Some(.All)
+
+    assert parse_tray_args(["--archive-dir", "   "]) is .Err(_)
+    assert parse_tray_args(["--archive-format", "csv"]) is .Err(_)
+    assert parse_tray_args(["--archive-template", "../escape"]) is .Err(_)
+    assert parse_tray_args(["--archive-ignore-prefix", ""]) is .Err(_)
+    assert parse_tray_args(["--archive-channels", "nope"]) is .Err(_)
+}
+
+test "draw_popover scales height and passes strict layout and contrast checks when archiving is enabled" {
+    let base_live = hexstream.BridgeLiveState.empty("tray", 77u64)
+    base_live.bridge_running = true
+    base_live.connected = true
+    base_live.server_url = "https://bridge-app.example.com"
+    base_live.channel_filter = .Remote
+    base_live.hex_health.hex_running = true
+    base_live.hex_health.model_loaded = true
+    base_live.hex_health.model_name = "parakeet-tdt-0.6b-v3-Q8_0.gguf"
+    base_live.hex_health.hex_version = "api-v6"
+    let s_off = TrayState.new(base_live, true)
+    assert popover_height(s_off) == PANEL_BASE_H
+
+    base_live.archive_enabled = true
+    base_live.archive_dir = "/Users/example/Documents/transcripts/very-long-archive-directory"
+    let s_on = TrayState.new(base_live, true)
+    s_on.popover_open = true
+    assert popover_height(s_on) == PANEL_BASE_H + 24.0
+    assert_popover_layout_clean(s_on, false)
+}
+

@@ -20,6 +20,8 @@ pub struct BridgeLiveState {
     pub bound_session_id: str,
     pub hex_health: HexHealthStatus,
     pub available_update: Option<str>,
+    pub archive_enabled: bool = false,
+    pub archive_dir: str = "",
 }
 
 pub fn BridgeLiveState.empty(mode: str, pid: u64) -> BridgeLiveState {
@@ -41,6 +43,8 @@ pub fn BridgeLiveState.empty(mode: str, pid: u64) -> BridgeLiveState {
         bound_session_id: "",
         hex_health: HexHealthStatus.default(.Unknown),
         available_update: .None,
+        archive_enabled: false,
+        archive_dir: "",
     }
 }
 
@@ -57,6 +61,8 @@ pub fn BridgeLiveState.observable_changed(prev: BridgeLiveState, next: BridgeLiv
         || prev.bound_session_id != next.bound_session_id
         || prev.hex_health != next.hex_health
         || prev.available_update != next.available_update
+        || prev.archive_enabled != next.archive_enabled
+        || prev.archive_dir != next.archive_dir
 }
 
 priv fn push_live_hex_health(mut ob: std.json.ObjectBuilder, h: HexHealthStatus) {
@@ -96,6 +102,8 @@ pub fn encode_live_status(s: BridgeLiveState) -> str {
         .Some(v) => ob.push("availableUpdate", .Str { value: v.clone() }),
         .None => ob.push("availableUpdate", .Null),
     }
+    ob.push("archiveEnabled", .Bool { value: s.archive_enabled })
+    ob.push("archiveDir", .Str { value: s.archive_dir.clone() })
     push_live_hex_health(mut ob, s.hex_health)
     ob.finish().encode()
 }
@@ -200,5 +208,7 @@ pub fn decode_live_status(text: str) -> BridgeLiveState fails { ParseError } {
         bound_session_id: json_str_or(root, "boundSessionId", ""),
         hex_health: decode_live_hex_health(root),
         available_update,
+        archive_enabled: ls_bool(root, "archiveEnabled", false),
+        archive_dir: json_str_or(root, "archiveDir", ""),
     }
 }

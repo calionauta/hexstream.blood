@@ -914,3 +914,203 @@ test "BridgeController.apply_heartbeat_response reconciles stale active mode on 
     }
 }
 
+priv fn make_test_utterance(
+    session_id: str,
+    meeting_id: str,
+    source: hexstream.Source,
+    start_ms: u64,
+    seq: u64,
+    text: str,
+    emitted_at_ms: i64,
+    is_final: bool,
+) -> hexstream.Utterance {
+    let chunk = hexstream.RawChunk {
+        source,
+        start_ms,
+        end_ms: start_ms + 1_000u64,
+        text: text.clone(),
+        speaker: .Some("spk1"),
+    }
+    let u = hexstream.build_utterance(meeting_id, session_id, 1u64, seq, chunk, emitted_at_ms)
+    u.is_final = is_final
+    u
+}
+
+test "BridgeConfig round-trips optional archive block and run_pair preserves it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-cfg-arch")?
+        defer tmp.close_quiet()
+        let cfg_path = tmp.join("config.json")?
+        let archive_cfg = hexstream.ArchiveConfig {
+            enabled: true,
+            dir: "~/.config/hexstream/archive",
+            format: .Both,
+            template: "{date}_{time}_{session}",
+            ignore_prefixes: ["txtest_", "demo_"],
+            channels: .Some(.Remote),
+        }
+        let cfg = BridgeConfig {
+            server_url: "https://example.com",
+            device_id: "bdev_1",
+            token: std.Redacted.new("tok_1"),
+            label: "Office",
+            policy: "hex_meet",
+            heartbeat_interval_ms: 5_000u64,
+            auth_header: .Bearer,
+            allow_http: false,
+            data_dir: .None,
+            archive: .Some(archive_cfg.clone()),
+        }
+        save_bridge_config(cfg_path, cfg)?
+        let loaded = load_bridge_config(cfg_path)?
+        assert loaded.archive == .Some(archive_cfg.clone())
+
+        // Re-pairing must preserve existing archive block.
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_post(
+                "/api/bridge/pair",
+                200u16,
+                r#"{"ok":true,"deviceId":"bdev_2","token":"tok_2","label":"Office 2","policy":"hex_meet","heartbeatIntervalMs":5000}"#,
+            )
+            let rc = run_pair("https://example.com", "code_123", "Office 2", .Some(cfg_path.clone()), .None, .Bearer, false)
+            assert rc == 0u8
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+        let repaired = load_bridge_config(cfg_path)?
+        assert repaired.device_id == "bdev_2"
+        assert repaired.archive == .Some(archive_cfg)
+
+        // Omitting archive block round-trips as None.
+        let bare_path = tmp.join("bare.json")?
+        let bare = BridgeConfig {
+            server_url: "https://example.com",
+            device_id: "bdev_bare",
+            token: std.Redacted.new("tok_bare"),
+            label: "Bare",
+            policy: "hex_meet",
+            heartbeat_interval_ms: 5_000u64,
+            auth_header: .Bearer,
+            allow_http: false,
+            data_dir: .None,
+        }
+        save_bridge_config(bare_path, bare)?
+        assert load_bridge_config(bare_path)?.archive is .None
+    }
+}
+
+test "TranscriptArchiver stays off by default and appends incrementally in md, ndjson, and both" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-arch")?
+        defer tmp.close_quiet()
+        let home_dir = tmp.join("home")?
+        let env_map = std.sys.EnvMap.empty().set("HOME", home_dir)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // 1. Default OFF creates no directory or file.
+            let off_dir = tmp.join("should-not-exist")?
+            let off = TranscriptArchiver.from_config(.None, hexstream.ArchiveOverrides {}, .All, .None)?
+            assert !off.is_enabled()
+            let u0 = make_test_utterance("ses_0", "mtg_0", .System, 1000u64, 1u64, "ignored", 1_798_761_600_000, true)
+            assert off.record_utterance(u0, "m") == .Ok(false)
+            assert !dir_exists(off_dir)
+
+            // 2. Both formats + custom template + tilde expansion + incremental append without duplicate header.
+            let arch_cfg = hexstream.ArchiveConfig {
+                enabled: true,
+                dir: "~/archives",
+                format: .Both,
+                template: "{date}_{time}_{session}",
+                ignore_prefixes: [],
+                channels: .Some(.All),
+            }
+            let arch = TranscriptArchiver.from_config(.Some(arch_cfg), hexstream.ArchiveOverrides {}, .Remote, .None)?
+            let non_final = make_test_utterance("ses_live", "mtg_1", .System, 0u64, 1u64, "partial", 1_798_761_600_000, false)
+            assert arch.record_utterance(non_final, "parakeet-v3") == .Ok(false)
+            assert !dir_exists(join_path(home_dir, "archives"))
+
+            let first = make_test_utterance("ses_live", "mtg_1", .System, 1_000u64, 1u64, "First line", 1_798_761_600_000, true)
+            let second = make_test_utterance("ses_live", "mtg_1", .Microphone, 65_000u64, 2u64, "Second line", 1_798_761_665_000, true)
+            assert arch.record_utterance(first, "parakeet-v3") == .Ok(true)
+            assert arch.record_utterance(second, "parakeet-v3") == .Ok(true)
+
+            let md_path = join_path(home_dir, "archives/2027-01-01_00-00-00_ses_live.md")
+            let nd_path = join_path(home_dir, "archives/2027-01-01_00-00-00_ses_live.ndjson")
+            let md_st = std.sys.Fs.stat(md_path)?
+            assert (md_st.mode & 0o077u16) == 0u16
+            let md_txt = std.sys.Fs.read_text(md_path)?
+            assert md_txt.contains("sessionId: \"ses_live\"")
+            assert md_txt.contains("meetingId: \"mtg_1\"")
+            assert md_txt.contains("channel: \"all\"")
+            assert md_txt.contains("model: \"parakeet-v3\"")
+            assert md_txt.contains("- [00:00:01] **remote (spk1):** First line\n")
+            assert md_txt.contains("- [00:01:05] **local (spk1):** Second line\n")
+            assert md_txt.split("sessionId:").len() == 2u64
+
+            let nd_lines = std.sys.Fs.read_text(nd_path)?.trim().lines()
+            assert nd_lines.len() == 3u64
+            let meta_val = std.json.Value.parse(nd_lines[0u64])?
+            assert meta_val.get_view("type").get()?.as_str().get()? == "session.meta"
+            assert meta_val.get_view("sessionId").get()?.as_str().get()? == "ses_live"
+            assert std.json.Value.parse(nd_lines[1u64])?.get_view("text").get()?.as_str().get()? == "First line"
+            assert std.json.Value.parse(nd_lines[2u64])?.get_view("text").get()?.as_str().get()? == "Second line"
+        }
+    }
+}
+
+test "TranscriptArchiver honors ignorePrefixes, channel filters, md/ndjson modes, and path/symlink security" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("hexstream-arch-sec")?
+        defer tmp.close_quiet()
+        let arch_dir = tmp.join("arch")?
+
+        // 1. ignorePrefixes + remote-only inherited from --only + md only.
+        let cfg_md = hexstream.ArchiveConfig {
+            enabled: true,
+            dir: arch_dir.clone(),
+            format: .Md,
+            template: "{date}_{session}",
+            ignore_prefixes: ["txtest_", "demo_"],
+            channels: .None,
+        }
+        let a_md = TranscriptArchiver.from_config(.Some(cfg_md), hexstream.ArchiveOverrides {}, .Remote, .None)?
+        assert a_md.record_utterance(make_test_utterance("txtest_99", "m1", .System, 0u64, 1u64, "skip", 1_798_761_600_000, true), "m") == .Ok(false)
+        assert a_md.record_utterance(make_test_utterance("demo_1", "m1", .System, 0u64, 1u64, "skip", 1_798_761_600_000, true), "m") == .Ok(false)
+        assert a_md.record_utterance(make_test_utterance("real_1", "m1", .Microphone, 0u64, 1u64, "local skip", 1_798_761_600_000, true), "m") == .Ok(false)
+        assert !dir_exists(arch_dir)
+        assert a_md.record_utterance(make_test_utterance("real_1", "m1", .System, 0u64, 2u64, "remote keep", 1_798_761_600_000, true), "m") == .Ok(true)
+        assert file_exists(join_path(arch_dir, "2027-01-01_real_1.md"))
+        assert !file_exists(join_path(arch_dir, "2027-01-01_real_1.ndjson"))
+
+        // 2. local-only filter + ndjson only.
+        let a_loc = TranscriptArchiver.from_config(
+            .Some(hexstream.ArchiveConfig { enabled: true, dir: arch_dir.clone(), format: .Ndjson, template: "{session}", channels: .Some(.Local) }),
+            hexstream.ArchiveOverrides {},
+            .Remote,
+            .None,
+        )?
+        assert a_loc.record_utterance(make_test_utterance("loc_1", "m2", .System, 0u64, 1u64, "no", 1_798_761_600_000, true), "m") == .Ok(false)
+        assert a_loc.record_utterance(make_test_utterance("loc_1", "m2", .Microphone, 0u64, 2u64, "yes", 1_798_761_600_000, true), "m") == .Ok(true)
+        assert !file_exists(join_path(arch_dir, "loc_1.md"))
+        assert file_exists(join_path(arch_dir, "loc_1.ndjson"))
+
+        // 3. Traversal sessionId stays strictly inside arch_dir; traversal template is rejected.
+        assert a_loc.record_utterance(make_test_utterance("../../escape", "m3", .Microphone, 0u64, 1u64, "safe", 1_798_761_600_000, true), "m") == .Ok(true)
+        assert !file_exists(tmp.join("escape.ndjson")?)
+        assert file_exists(join_path(arch_dir, "escape.ndjson"))
+        assert (try TranscriptArchiver.from_config(
+            .None,
+            hexstream.ArchiveOverrides { dir: .Some(arch_dir.clone()), template: .Some("../bad") },
+            .All,
+            .None,
+        )) is .Err(_)
+
+        // 4. Pre-existing symlink target is refused without modifying the symlink destination.
+        let victim = tmp.join("victim.ndjson")?
+        std.sys.Fs.write(victim, std.bytes.of_str("untouched"))?
+        let link_path = join_path(arch_dir, "sym_ses.ndjson")
+        std.sys.Fs.symlink(victim, link_path)?
+        assert a_loc.record_utterance(make_test_utterance("sym_ses", "m4", .Microphone, 0u64, 1u64, "blocked", 1_798_761_600_000, true), "m") is .Err(_)
+        assert std.sys.Fs.read_text(victim)? == "untouched"
+    }
+}
+
+
