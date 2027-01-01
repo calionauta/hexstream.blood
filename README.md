@@ -1,6 +1,6 @@
 # hexstream.blood
 
-Generic, reusable Blood `0.0.28` workspace and CLI (`hexstream`) wrapping **Blood Hex** live meeting transcripts with zero application coupling.
+Generic, reusable Blood `0.0.28` workspace, CLI (`hexstream`), and macOS menu bar companion (`hexstream-tray`) wrapping **Blood Hex** live meeting transcripts with zero application coupling.
 
 It reads Blood Hex's local data directory strictly **read-only** (`transcript.rolling.ndjson`, `transcript.ndjson`, `manifest.json`, `local-api.json`), watches live appends with `pkg/watch` (zero busy polling), and delivers normalized transcript events through three orthogonal outputs:
 
@@ -38,6 +38,7 @@ blood lint
 bandage --fail-on warn
 bandage complexity
 blood build hexstream.cli.main --release -o ./hexstream
+blood build hexstream.tray.main --release -o ./hexstream-tray  # macOS
 ./hexstream --help
 ```
 
