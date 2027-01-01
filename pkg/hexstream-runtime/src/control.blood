@@ -81,7 +81,21 @@ pub fn BridgeController.apply_command(
     true
 }
 
+priv fn has_pending_capture_start(commands: [hexstream.BridgeCommand]) -> bool {
+    for cmd in commands {
+        if cmd.kind == .CaptureStart {
+            return true
+        }
+        if cmd.kind == .SessionBound && cmd.capture_mode == .Some(.Active) {
+            return true
+        }
+    }
+    false
+}
+
 /// Applies all piggybacked commands from a heartbeat response through the same deduplicator.
+/// Reconciles stale `.Active` state back to `.Standby` when the server reports `standby`
+/// without a pending `capture.start` (or active `session.bound`) in the same response.
 pub fn BridgeController.apply_heartbeat_response(
     mut ctrl: BridgeController,
     resp: hexstream.HeartbeatResponse,
@@ -96,8 +110,13 @@ pub fn BridgeController.apply_heartbeat_response(
     if resp.source_epoch > 0u64 {
         ctrl.source_epoch = resp.source_epoch
     }
+    let has_start = has_pending_capture_start(resp.commands)
     for cmd in resp.commands {
         let _ = ctrl.apply_command(cmd, mut local_api)
+    }
+    if resp.capture_mode == .Standby && ctrl.capture_mode == .Active && !has_start {
+        ctrl.capture_mode = .Standby
+        let _ = local_api.stop_meeting_if_started()
     }
 }
 

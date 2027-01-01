@@ -927,6 +927,11 @@ priv fn run_bridge_heartbeat(
                 st.last_hb_ok_ms = now_ms
                 st.last_hb_err = ""
                 ctrl.apply_heartbeat_response(hb_resp, mut local_api)
+                st.last_health.capture_mode = ctrl.capture_mode
+                st.last_health.active_meeting_id = local_api.active_meeting_id.clone()
+                if SseServerState.update_health(st.last_health) {
+                    let _ = publish_sse_event(.Health(st.last_health.clone()))
+                }
                 std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
                     p.0 = ctrl.bound_session_id.clone()
                     p.1 = ctrl.source_epoch
