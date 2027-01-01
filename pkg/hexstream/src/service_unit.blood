@@ -1,0 +1,135 @@
+namespace hexstream
+
+pub const SERVICE_LABEL: str = "io.hexstream.bridge"
+pub const SYSTEMD_UNIT_NAME: str = "hexstream.service"
+
+/// Declarative specification for generating a LaunchAgent plist or systemd user unit.
+@derive(Eq, Show)
+pub struct ServiceSpec {
+    pub label: str,
+    pub program_path: str,
+    pub args: Vec<str>,
+    pub log_path: str,
+    pub is_tray: bool,
+    pub env_path: Option<str>,
+}
+
+priv fn escape_bytes_with(input: str, map_byte: (u8) -> str) -> str {
+    let out = std.text.with_capacity(input.len())
+    let raw = std.bytes.of_str(input)
+    let view_b = raw.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < view_b.len() {
+        let rep = map_byte(view_b[i])
+        if rep.len() > 0u64 {
+            if i > start {
+                if (try std.text.from_utf8_slice(view_b[start..i])) is .Ok(seg) {
+                    out.push(seg)
+                }
+            }
+            out.push(rep)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < view_b.len() {
+        if (try std.text.from_utf8_slice(view_b[start..view_b.len()])) is .Ok(tail) {
+            out.push(tail)
+        }
+    }
+    out
+}
+
+/// Escapes XML special characters for safe plist interpolation.
+pub fn xml_escape(input: str) -> str {
+    escape_bytes_with(input, |b: u8| -> str {
+        match b {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            _ => "",
+        }
+    })
+}
+
+/// Renders a macOS `launchd` user LaunchAgent plist.
+/// `KeepAlive.SuccessfulExit = false` restarts on crashes while honoring clean `Quit` (exit 0).
+pub fn render_launchd_plist(spec: ServiceSpec) -> str {
+    let proc_type = if spec.is_tray { "Interactive" } else { "Background" }
+    let out = std.text.with_capacity(1024u64)
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    out.push("  <key>Label</key>\n  <string>${xml_escape(spec.label)}</string>\n")
+    out.push("  <key>ProgramArguments</key>\n  <array>\n")
+    out.push("    <string>${xml_escape(spec.program_path)}</string>\n")
+    for arg in spec.args {
+        out.push("    <string>${xml_escape(arg)}</string>\n")
+    }
+    out.push("  </array>\n")
+    out.push("  <key>RunAtLoad</key>\n  <true/>\n")
+    out.push("  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n")
+    out.push("  <key>ThrottleInterval</key>\n  <integer>10</integer>\n")
+    out.push("  <key>ProcessType</key>\n  <string>$proc_type</string>\n")
+    out.push("  <key>StandardOutPath</key>\n  <string>${xml_escape(spec.log_path)}</string>\n")
+    out.push("  <key>StandardErrorPath</key>\n  <string>${xml_escape(spec.log_path)}</string>\n")
+    if spec.env_path is .Some(env_p) {
+        if env_p.len() > 0u64 {
+            out.push("  <key>EnvironmentVariables</key>\n  <dict>\n")
+            out.push("    <key>PATH</key>\n    <string>${xml_escape(env_p)}</string>\n")
+            out.push("  </dict>\n")
+        }
+    }
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+/// Quotes one argument for systemd `ExecStart=` following systemd's escaping rules.
+pub fn systemd_quote_arg(arg: str) -> str {
+    let needs_quote = arg.len() == 0u64
+        || arg.contains(" ")
+        || arg.contains("\t")
+        || arg.contains("\"")
+        || arg.contains("\\")
+        || arg.contains("%")
+    if !needs_quote {
+        return arg.clone()
+    }
+    let escaped = escape_bytes_with(arg, |b: u8| -> str {
+        match b {
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            '%' => "%%",
+            _ => "",
+        }
+    })
+    "\"$escaped\""
+}
+
+/// Renders a Linux `systemd --user` service unit file.
+pub fn render_systemd_unit(spec: ServiceSpec) -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("[Unit]\n")
+    out.push("Description=Hexstream Blood Hex transcript bridge\n")
+    out.push("After=network-online.target\n\n")
+    out.push("[Service]\n")
+    out.push("Type=simple\n")
+    out.push("ExecStart=${systemd_quote_arg(spec.program_path)}")
+    for arg in spec.args {
+        out.push(" ${systemd_quote_arg(arg)}")
+    }
+    out.push("\n")
+    out.push("Restart=on-failure\n")
+    out.push("RestartSec=5\n")
+    if spec.env_path is .Some(env_p) {
+        if env_p.len() > 0u64 {
+            out.push("Environment=${systemd_quote_arg("PATH=${env_p}")}\n")
+        }
+    }
+    out.push("\n[Install]\n")
+    out.push("WantedBy=default.target\n")
+    out
+}

@@ -1,0 +1,65 @@
+namespace hexstream.tray
+
+/// Action emitted by the native macOS `NSStatusItem` button or right-click menu.
+@derive(Eq, Show, Copy)
+pub enum TrayNativeAction {
+    None,
+    TogglePopover { anchor_x: f64, anchor_y: f64 },
+    PauseResume,
+    CheckUpdate,
+    OpenLogs,
+    Quit,
+}
+
+priv fn decode_native_action(code: u32, ax: f64, ay: f64) -> TrayNativeAction {
+    match code {
+        1u32 => .TogglePopover { anchor_x: ax, anchor_y: ay },
+        2u32 => .PauseResume,
+        3u32 => .CheckUpdate,
+        4u32 => .OpenLogs,
+        5u32 => .Quit,
+        _ => .None,
+    }
+}
+
+/// Thread-safe FFI bindings to `src/tray_mac.m` (or `src/tray_stub.c` on Linux).
+pub shareable extern service TraySys {
+    fn init() -> u64 = "hexstream_tray_init"
+    fn set_state(visual_state: u32, tooltip: [u8], has_update: u32, paused: u32) = "hexstream_tray_set_state"
+    fn poll_action(mut anchor_x: f64, mut anchor_y: f64) -> u32 = "hexstream_tray_poll_action"
+    fn wake() = "hexstream_tray_wake"
+    fn shutdown() = "hexstream_tray_shutdown"
+}
+
+/// Testable capability service abstracting the native menu bar status item.
+pub shareable service TrayHost {
+    fn init() -> bool
+    fn set_state(visual_state: u32, tooltip: str, has_update: bool, paused: bool)
+    fn poll_action() -> TrayNativeAction
+    fn wake()
+    fn shutdown()
+}
+
+/// Live `TrayHost` backed by `TraySys`.
+pub layer TrayHost.Live: TrayHost needs { TraySys } {
+    fn init() -> bool {
+        TraySys.init() == 1u64
+    }
+    fn set_state(visual_state: u32, tooltip: str, has_update: bool, paused: bool) {
+        let upd_flag: u32 = if has_update { 1u32 } else { 0u32 }
+        let paused_flag: u32 = if paused { 1u32 } else { 0u32 }
+        TraySys.set_state(visual_state, std.bytes.of_str(tooltip), upd_flag, paused_flag)
+    }
+    fn poll_action() -> TrayNativeAction {
+        let ax: f64 = 0.0
+        let ay: f64 = 0.0
+        let code = TraySys.poll_action(mut ax, mut ay)
+        decode_native_action(code, ax, ay)
+    }
+    fn wake() {
+        TraySys.wake()
+    }
+    fn shutdown() {
+        TraySys.shutdown()
+    }
+}

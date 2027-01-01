@@ -2,16 +2,18 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
-  check:
+  check-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install blood (from workspace.blood)
         run: |
-          BLOOD_VERSION="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]\+\)".*/\1/p' workspace.blood)"
+          BLOOD_VERSION="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"][^"]*\)".*/\1/p' workspace.blood)"
           test -n "$BLOOD_VERSION" || { echo "ERROR: missing toolchain in workspace.blood" >&2; exit 1; }
           mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/blood"
           tmp="$(mktemp -d)"
@@ -27,13 +29,16 @@ jobs:
           chmod +x "$HOME/.local/opt/blood/blood"
           ln -sf "$HOME/.local/opt/blood/blood" "$HOME/.local/bin/blood"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Fetch, check, test, and lint workspace
+      - name: Fetch, check, test, lint, and build CLI
         run: |
           blood --version
           blood pkg fetch
           blood --frozen check
           blood --frozen test
           blood lint
+          blood build hexstream.cli.main --release -o ./hexstream
+          ./hexstream --version
+          sh -n install.sh
       - name: Install bandage v0.2.0
         run: |
           curl -fsSLO https://github.com/anveld-dev/bandage/releases/download/v0.2.0/bandage-linux-x86_64.tar.gz
@@ -45,3 +50,36 @@ jobs:
         run: |
           ./bandage --fail-on warn
           ./bandage complexity
+
+  check-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install blood (from workspace.blood)
+        run: |
+          BLOOD_VERSION="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"][^"]*\)".*/\1/p' workspace.blood)"
+          test -n "$BLOOD_VERSION" || { echo "ERROR: missing toolchain in workspace.blood" >&2; exit 1; }
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/blood"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tarball="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          base_url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSL -o "$tmp/$tarball" "$base_url/$tarball"
+          curl -fsSL -o "$tmp/SHA256SUMS.txt" "$base_url/SHA256SUMS.txt"
+          entry="$(awk -v f="$tarball" '$2 == f { print }' "$tmp/SHA256SUMS.txt")"
+          test -n "$entry" || { echo "ERROR: $tarball missing from SHA256SUMS.txt" >&2; exit 1; }
+          (cd "$tmp" && printf '%s\n' "$entry" | shasum -a 256 -c -)
+          tar -xzf "$tmp/$tarball" -C "$HOME/.local/opt/blood"
+          chmod +x "$HOME/.local/opt/blood/blood"
+          ln -sf "$HOME/.local/opt/blood/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Fetch, check, test, and build CLI + tray companion
+        run: |
+          blood --version
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen test
+          blood build hexstream.cli.main --release -o ./hexstream
+          blood build hexstream.tray.main --release -o ./hexstream-tray
+          ./hexstream --version
+          ./hexstream-tray --version

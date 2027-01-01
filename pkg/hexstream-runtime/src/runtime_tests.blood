@@ -157,7 +157,7 @@ test "HexTailer watches live append and completion reconciliation strictly read-
             std.bytes.of_str("{\"source\":\"system\",\"start_ms\":1000,\"end_ms\":2500,\"text\":\"Remote hi\",\"speaker\":\"s1\"}\n"),
         )?
         let events: Vec<hexstream.SinkEvent> = []
-        tailer.poll_batch(1_000u64, "ses_7", 2u64, mut events)
+        let _ = tailer.poll_batch_checked(1_000u64, "ses_7", 2u64, mut events)
         if events.len() == 0u64 {
             tailer.scan_all("ses_7", 2u64, mut events)
         }
@@ -223,7 +223,7 @@ test "HexTailer detects meeting subdirectory created after attach without restar
             if attempt >= 3u64 || saw_utterance {
                 break
             }
-            tailer.poll_batch(500u64, "ses_dyn", 1u64, mut events)
+            let _ = tailer.poll_batch_checked(500u64, "ses_dyn", 1u64, mut events)
             for ev in events {
                 if ev is .Utterance(u) && u.meeting_id == "mtg_new_1" && u.text == "Dynamic dir" {
                     saw_utterance = true
@@ -405,6 +405,7 @@ test "PushClient.send_heartbeat includes sentAtMs and standalone run_push reject
         std.sys.SystemProcess,
         std.sys.Signals.Live,
         std.os.Libc,
+        std.tasks.PoolTasks,
         http.Client.Stub(http.ClientStubConfig {}),
     } {
         http.ClientStubCtrl.on_post(

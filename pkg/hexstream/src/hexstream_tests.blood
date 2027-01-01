@@ -295,3 +295,113 @@ test "encode_meetings_start_request and encode_meetings_stop_request match blood
     assert stop.get_view("command").get()?.as_str().get()? == "meetings.stop"
     assert stop.get_view("args").get()?.get_view("id").get()?.as_str().get()? == "1798643814688"
 }
+
+test "render_launchd_plist and render_systemd_unit escape values safely" {
+    let spec = ServiceSpec {
+        label: SERVICE_LABEL,
+        program_path: "/Users/alice & bob/bin/hexstream-tray",
+        args: ["--only", "remote", "--data-dir", "/tmp/a<b>c\"d'e"],
+        log_path: "/Users/alice/Library/Logs/hexstream/hexstream.log",
+        is_tray: true,
+        env_path: .Some("/usr/local/bin:/opt/bin"),
+    }
+    let plist = render_launchd_plist(spec)
+    assert plist.contains("<string>io.hexstream.bridge</string>")
+    assert plist.contains("<string>/Users/alice &amp; bob/bin/hexstream-tray</string>")
+    assert plist.contains("<string>/tmp/a&lt;b&gt;c&quot;d&apos;e</string>")
+    assert plist.contains("<key>SuccessfulExit</key>\n    <false/>")
+    assert plist.contains("<key>ThrottleInterval</key>\n  <integer>10</integer>")
+    assert plist.contains("<string>Interactive</string>")
+    assert plist.contains("<key>PATH</key>")
+
+    let headless_spec = ServiceSpec {
+        label: SERVICE_LABEL,
+        program_path: "/home/user/.local/bin/hexstream",
+        args: ["run", "--only", "remote", "--data-dir", "/tmp/my 100% \"dir\""],
+        log_path: "",
+        is_tray: false,
+        env_path: .None,
+    }
+    let unit = render_systemd_unit(headless_spec)
+    assert unit.contains("ExecStart=/home/user/.local/bin/hexstream run --only remote --data-dir \"/tmp/my 100%% \\\"dir\\\"\"")
+    assert unit.contains("Restart=on-failure")
+    assert unit.contains("WantedBy=default.target")
+
+    let mac_bg = render_launchd_plist(headless_spec)
+    assert mac_bg.contains("<string>Background</string>")
+}
+
+test "update_spec maps targets parses GitHub release validates sha256 and detects managed installs" {
+    assert ReleaseTarget.from_os_arch("macos", "arm64") == .Ok(.MacOsArm64)
+    assert ReleaseTarget.from_os_arch("Darwin", "aarch64") == .Ok(.MacOsArm64)
+    assert ReleaseTarget.from_os_arch("linux", "x86_64") == .Ok(.LinuxX86_64)
+    assert ReleaseTarget.from_os_arch("linux", "aarch64") == .Ok(.LinuxArm64)
+    assert ReleaseTarget.from_os_arch("macos", "x86_64") is .Err(_)
+    assert ReleaseTarget.MacOsArm64.asset_filename() == "hexstream-aarch64-apple-darwin.tar.gz"
+    assert ReleaseTarget.MacOsArm64.includes_tray()
+    assert !ReleaseTarget.LinuxX86_64.includes_tray()
+
+    let rel_json = r#"{"tag_name":"v0.2.1","html_url":"https://github.com/calionauta/hexstream.blood/releases/tag/v0.2.1","assets":[{"name":"hexstream-x86_64-unknown-linux-gnu.tar.gz","browser_download_url":"https://github.com/calionauta/hexstream.blood/releases/download/v0.2.1/hexstream-x86_64-unknown-linux-gnu.tar.gz"},{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/calionauta/hexstream.blood/releases/download/v0.2.1/SHA256SUMS.txt"}]}"#
+    let info = parse_github_latest_release(rel_json, .LinuxX86_64)?
+    assert info.tag == "v0.2.1"
+    assert info.version == "0.2.1"
+    assert info.asset_name == "hexstream-x86_64-unknown-linux-gnu.tar.gz"
+    assert (try parse_github_latest_release(rel_json, .MacOsArm64)) is .Err(_)
+
+    let insecure_json = r#"{"tag_name":"v0.2.1","assets":[{"name":"hexstream-x86_64-unknown-linux-gnu.tar.gz","browser_download_url":"http://evil.example.com/a.tar.gz"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.com/SHA256SUMS.txt"}]}"#
+    assert (try parse_github_latest_release(insecure_json, .LinuxX86_64)) is .Err(_)
+
+    let sums = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  hexstream-x86_64-unknown-linux-gnu.tar.gz\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *./hexstream-aarch64-apple-darwin.tar.gz\n"
+    assert parse_sha256sums(sums, "hexstream-x86_64-unknown-linux-gnu.tar.gz")
+        == .Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+    assert parse_sha256sums(sums, "hexstream-aarch64-apple-darwin.tar.gz")
+        == .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert parse_sha256sums(sums, "missing.tar.gz") is .None
+    assert parse_sha256sums("not-a-hash  hexstream-x86_64-unknown-linux-gnu.tar.gz\n", "hexstream-x86_64-unknown-linux-gnu.tar.gz") is .None
+
+    assert detect_managed_install_reason("/opt/homebrew/Cellar/hexstream/0.2.0/bin/hexstream") is .Some(_)
+    assert detect_managed_install_reason("/nix/store/abc-hexstream/bin/hexstream") is .Some(_)
+    assert detect_managed_install_reason("/usr/bin/hexstream") is .Some(_)
+    assert detect_managed_install_reason("/home/alice/.local/bin/hexstream") is .None
+
+    assert safe_release_binary_name("hexstream") == .Some("hexstream")
+    assert safe_release_binary_name("./hexstream-tray") == .Some("hexstream-tray")
+    assert safe_release_binary_name("../hexstream") is .None
+    assert safe_release_binary_name("/usr/bin/hexstream") is .None
+    assert safe_release_binary_name("sub/hexstream") is .None
+    assert safe_release_binary_name("README.md") is .None
+}
+
+test "BridgeLiveState JSON round-trip and observable change detection" {
+    let base = BridgeLiveState.empty("tray", 4242u64)
+    base.bridge_running = true
+    base.connected = true
+    base.server_url = "https://app.example.com"
+    base.device_id = "dev_1"
+    base.channel_filter = .Remote
+    base.last_heartbeat_ok_ms = 1_000
+    base.available_update = .Some("0.2.1")
+    base.hex_health = HexHealthStatus {
+        hex_running: true,
+        hex_channel: .Release,
+        hex_version: "api-v6",
+        model_loaded: true,
+        model_name: "parakeet",
+        audio_tracks: "mic+system",
+        active_meeting_id: "m_1",
+        capture_mode: .Active,
+        last_error: "",
+        last_command_id: "cmd_1",
+    }
+
+    let decoded = decode_live_status(encode_live_status(base))?
+    assert decoded == base
+
+    let hb_only = base.clone()
+    hb_only.last_heartbeat_ok_ms = 6_000
+    assert !BridgeLiveState.observable_changed(base, hb_only)
+
+    let paused = base.clone()
+    paused.paused = true
+    assert BridgeLiveState.observable_changed(base, paused)
+}

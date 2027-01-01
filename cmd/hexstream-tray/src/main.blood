@@ -1,0 +1,447 @@
+namespace hexstream.tray
+
+priv struct TrayCliOpts {
+    show_help: bool = false,
+    show_version: bool = false,
+    config_path: Option<str> = .None,
+    state_path: Option<str> = .None,
+    data_dir: Option<str> = .None,
+    channel_filter: hexstream.ChannelFilter = .All,
+}
+
+priv fn take_opt_val(args: [str], i: u64, flag: str) -> Result<str, str> {
+    if i + 1u64 >= args.len() {
+        return .Err("missing value for $flag")
+    }
+    .Ok(args[i + 1u64].clone())
+}
+
+priv fn parse_tray_args(args: [str]) -> Result<TrayCliOpts, str> {
+    let opts = TrayCliOpts {}
+    loop (i: u64 = 0u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--help" | "-h" => { opts.show_help = true; continue(i + 1u64) },
+            "--version" | "-v" => { opts.show_version = true; continue(i + 1u64) },
+            "--config" => { opts.config_path = .Some(take_opt_val(args, i, "--config")?); continue(i + 2u64) },
+            "--state" => { opts.state_path = .Some(take_opt_val(args, i, "--state")?); continue(i + 2u64) },
+            "--data-dir" => { opts.data_dir = .Some(take_opt_val(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--only" => {
+                let raw = take_opt_val(args, i, "--only")?
+                match hexstream.ChannelFilter.from_str(raw) {
+                    .Ok(f) => { opts.channel_filter = f; continue(i + 2u64) },
+                    .Err(msg) => return .Err(msg),
+                }
+            },
+            other => return .Err("unknown flag '$other'"),
+        }
+    }
+    .Ok(opts)
+}
+
+priv fn tray_usage_text() -> str {
+    "hexstream-tray ${hexstream.VERSION} - macOS menu bar companion for hexstream
+
+USAGE:
+  hexstream-tray [--only all|remote|local] [--config <PATH>] [--state <PATH>] [--data-dir <PATH>]
+"
+}
+
+priv enum TrayBridgeNotice {
+    Snapshot(hexstream.BridgeLiveState),
+    ShowRequested,
+}
+
+priv enum TrayUpdateReq {
+    Check,
+    Apply { info: hexstream.ReleaseInfo },
+    Stop,
+}
+
+priv layer TrayBridgeObserver(
+    notice_sink: std.sync.Sink<TrayBridgeNotice>,
+): hexstream.runtime.BridgeObserver needs { TrayHost } {
+    fn on_state_changed(state: hexstream.BridgeLiveState) {
+        let vis = derive_visual_state(state)
+        let tip = derive_tooltip(state)
+        TrayHost.set_state(vis.code(), tip, state.available_update is .Some(_), state.paused)
+        let _ = notice_sink.try_send(.Snapshot(state.clone()))
+        TrayHost.wake()
+    }
+    fn on_show_requested() {
+        let _ = notice_sink.try_send(.ShowRequested)
+        TrayHost.wake()
+    }
+}
+
+priv fn sync_tray_icon(state: TrayState) needs { TrayHost } {
+    let vis = derive_visual_state(state.live)
+    TrayHost.set_state(vis.code(), derive_tooltip(state.live), state.has_available_update(), state.live.paused)
+}
+
+priv fn tray_update_worker(
+    req_ch: view std.sync.Channel<TrayUpdateReq>,
+    move upd_tx: std.sync.Sink<TrayMsg>,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Process, std.tasks.Tasks, TrayHost } {
+    provide {
+        tls.Unaudited,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+    } {
+        loop {
+            match try req_ch.recv() {
+                .Ok(.Check) => {
+                    let res = hexstream.runtime.check_for_update_background(hexstream.DEFAULT_GITHUB_API_BASE)
+                    let _ = upd_tx.try_send(.UpdateCheckFinished { result: res })
+                    TrayHost.wake()
+                },
+                .Ok(.Apply { info }) => {
+                    let res: Result<str, str> = match hexstream.runtime.resolve_self_executable() {
+                        .Err(err) => .Err(err),
+                        .Ok(exe_path) => {
+                            let cli_path = match hexstream.runtime.parent_dir(exe_path) {
+                                .Some(dir) => hexstream.runtime.join_path(dir, "hexstream"),
+                                .None => exe_path,
+                            }
+                            match hexstream.runtime.apply_release_update(info, cli_path) {
+                                .Ok(()) => {
+                                    if hexstream.runtime.is_login_service_enabled() {
+                                        let _ = hexstream.runtime.restart_login_service()
+                                    }
+                                    .Ok(info.version.clone())
+                                },
+                                .Err(err) => .Err(err),
+                            }
+                        },
+                    }
+                    let _ = upd_tx.try_send(.UpdateApplyFinished { result: res })
+                    TrayHost.wake()
+                },
+                .Ok(.Stop) | .Err(_) => break,
+            }
+        }
+    }
+    std.sync.Sink.release(move upd_tx)
+}
+
+priv fn execute_tray_effect(
+    eff: TrayEffect,
+    mut state: TrayState,
+    ctrl_tx: view std.sync.Sink<hexstream.runtime.BridgeControlAction>,
+    upd_req_tx: view std.sync.Sink<TrayUpdateReq>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    opts: TrayCliOpts,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, TrayHost, ui.desktop.Host } {
+    match eff {
+        .None => (),
+        .SendBridgeAction { action } => {
+            let _ = ctrl_tx.try_send(action)
+            sync_tray_icon(state)
+        },
+        .SetLoginEnabled { enabled } => {
+            let svc_opts = hexstream.runtime.ServiceOptions {
+                action: if enabled { .Install } else { .Uninstall },
+                channel_filter: opts.channel_filter,
+                config_path: opts.config_path.clone(),
+                state_path: opts.state_path.clone(),
+                data_dir: opts.data_dir.clone(),
+            }
+            if hexstream.runtime.set_login_service_enabled(enabled, svc_opts) is .Err(err) {
+                state.login_enabled = !enabled
+                state.status_note = err
+            }
+        },
+        .CheckUpdates => {
+            let _ = upd_req_tx.try_send(.Check)
+        },
+        .InstallUpdate { info } => {
+            let _ = upd_req_tx.try_send(.Apply { info: info.clone() })
+        },
+        .OpenLogs => {
+            if (try hexstream.runtime.resolve_service_log_path()) is .Ok(log_p) {
+                let target = if hexstream.runtime.file_exists(log_p) {
+                    log_p
+                } else {
+                    hexstream.runtime.parent_dir(log_p) ?? log_p
+                }
+                let _ = try ui.desktop.reveal_file(target)
+            }
+        },
+        .Quit => {
+            state.popover_open = false
+            state.popover_seen_focus = false
+            std.sync.Shared.with(stop_flag, |flag| flag.store(true, .Release))
+        },
+    }
+}
+
+priv fn apply_and_execute(
+    mut state: TrayState,
+    move msg: TrayMsg,
+    ctrl_tx: view std.sync.Sink<hexstream.runtime.BridgeControlAction>,
+    upd_req_tx: view std.sync.Sink<TrayUpdateReq>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    opts: TrayCliOpts,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, TrayHost, ui.desktop.Host } {
+    let eff = apply_tray_ui_msg(mut state, move msg)
+    execute_tray_effect(eff, mut state, ctrl_tx, upd_req_tx, stop_flag, opts)
+    sync_tray_icon(state)
+}
+
+priv fn drain_and_apply_pending(
+    mut state: TrayState,
+    notice_ch: view std.sync.Channel<TrayBridgeNotice>,
+    upd_ch: view std.sync.Channel<TrayMsg>,
+    ctrl_tx: view std.sync.Sink<hexstream.runtime.BridgeControlAction>,
+    upd_req_tx: view std.sync.Sink<TrayUpdateReq>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    opts: TrayCliOpts,
+    mut runner: ui.app.Runner<TrayWin, TrayMsg>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, TrayHost, ui.desktop.Host } {
+    let dirty = false
+    loop {
+        match notice_ch.try_recv() {
+            .Ok(.Snapshot(snap)) => {
+                let keep_upd = state.live.available_update.clone()
+                if snap.connected && state.status_note.len() > 0u64 {
+                    state.status_note = ""
+                }
+                state.live = snap
+                if state.live.available_update is .None {
+                    state.live.available_update = keep_upd
+                }
+                dirty = true
+            },
+            .Ok(.ShowRequested) => {
+                state.popover_open = true
+                state.popover_seen_focus = false
+                dirty = true
+            },
+            _ => break,
+        }
+    }
+    loop {
+        match upd_ch.try_recv() {
+            .Ok(msg) => {
+                apply_and_execute(mut state, move msg, ctrl_tx, upd_req_tx, stop_flag, opts)
+                dirty = true
+            },
+            _ => break,
+        }
+    }
+    loop {
+        let msg_opt: Option<TrayMsg> = match TrayHost.poll_action() {
+            .None => break,
+            .TogglePopover { anchor_x, anchor_y } =>
+                .Some(.TogglePopover { anchor_x: anchor_x.to_f32(), anchor_y: anchor_y.to_f32() }),
+            .PauseResume => .Some(.PauseResume),
+            .CheckUpdate => .Some(.ManualUpdateCheck),
+            .OpenLogs => .Some(.OpenLogs),
+            .Quit => .Some(.Quit),
+        }
+        if move msg_opt is .Some(msg) {
+            apply_and_execute(mut state, move msg, ctrl_tx, upd_req_tx, stop_flag, opts)
+            dirty = true
+        }
+    }
+    if dirty && state.popover_open {
+        runner.invalidate(.Popover)
+    }
+}
+
+priv fn declare_tray_shell(state: TrayState, mut sh: ui.app.Shell<TrayWin, TrayMsg>) {
+    // Zero windows declared when closed = 0 MB Metal/GPU memory while idle.
+    if state.popover_open {
+        sh.window_with(
+            .Popover,
+            "Hexstream",
+            ui.app.WindowSpec {
+                kind: .FloatingPanel {
+                    size: ui.Size { w: PANEL_W, h: PANEL_H },
+                    origin: .Some(state.anchor),
+                    focus: .Activating,
+                    close: .Close,
+                    visible: true,
+                },
+                theme: .Dark,
+            },
+        )
+        sh.on_close(.DismissPopover)
+        sh.on_change(|info: ui.WindowInfo| -> TrayMsg {
+            .WindowFocusChanged { focused: info.focused }
+        })
+    }
+    sh.on_quit(.Quit)
+    sh.every("update_check", std.time.Duration { ns: 21_600_000_000_000 }, .PassiveUpdateCheck)
+}
+
+priv fn run_tray_loop(
+    opts: TrayCliOpts,
+    login_enabled: bool,
+) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Stdio, TrayHost, ui.WindowHost, ui.desktop.Host } {
+    if !TrayHost.init() {
+        std.sys.Stdio.eprintln("error: hexstream-tray requires a macOS desktop session")
+        return 1u8
+    }
+    defer TrayHost.shutdown()
+
+    let ctrl_ch = std.sync.Channel.new<hexstream.runtime.BridgeControlAction>(32u64)
+    let notice_ch = std.sync.Channel.new<TrayBridgeNotice>(64u64)
+    let upd_ch = std.sync.Channel.new<TrayMsg>(16u64)
+    let upd_req_ch = std.sync.Channel.new<TrayUpdateReq>(8u64)
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    let ctrl_tx = ctrl_ch.sink()
+    let upd_req_tx = upd_req_ch.sink()
+
+    let session_opts = hexstream.runtime.BridgeSessionOptions {
+        run_opts: hexstream.runtime.RunOptions {
+            config_path: opts.config_path.clone(),
+            state_path: opts.state_path.clone(),
+            data_dir: opts.data_dir.clone(),
+            channel_filter: opts.channel_filter,
+        },
+        mode: "tray",
+        use_signals: false,
+        skip_lock: true,
+        enable_control_sock: true,
+    }
+    let init_live = hexstream.BridgeLiveState.empty("tray", std.os.current_pid().to_u64())
+    init_live.channel_filter = opts.channel_filter
+    let state = TrayState.new(init_live, login_enabled)
+    let runner = ui.app.Runner.open<TrayWin, TrayMsg>()
+    runner.set_quit_policy(.Explicit)
+    defer runner.close()
+
+    let base_env = std.sys.Env.snapshot()
+
+    scope {
+        let bridge_task = fork {
+            let notice_sink = notice_ch.sink()
+            let bridge_stop = stop_flag.share()
+            let b_env = base_env.clone()
+            provide {
+                std.sys.Env.Fixed(move b_env),
+                tls.Unaudited,
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                TrayBridgeObserver(notice_sink),
+            } {
+                let _ = hexstream.runtime.run_bridge_session(session_opts, .Some(ctrl_ch), bridge_stop)
+            }
+            std.sync.Shared.release_atomic(move bridge_stop)
+            std.sync.Sink.release(move notice_sink)
+        }
+        let update_task = fork {
+            let u_env = base_env.clone()
+            provide { std.sys.Env.Fixed(move u_env) } {
+                tray_update_worker(upd_req_ch, upd_ch.sink())
+            }
+        }
+        loop {
+            drain_and_apply_pending(
+                mut state,
+                notice_ch,
+                upd_ch,
+                ctrl_tx,
+                upd_req_tx,
+                stop_flag,
+                opts,
+                mut runner,
+            )
+            if std.sync.Shared.with(stop_flag, |flag| flag.load(.Acquire)) || runner.should_exit() {
+                runner.request_quit()
+                break
+            }
+            let keep = runner.next(
+                mut state,
+                |s: TrayState, mut sh: ui.app.Shell<TrayWin, TrayMsg>| {
+                    declare_tray_shell(s, mut sh)
+                },
+                |_id: TrayWin, s: TrayState, mut v: ui.View<TrayMsg>| {
+                    draw_popover(s, mut v)
+                },
+                |mut s: TrayState, move msg: TrayMsg, mut _cmds: ui.Cmds<TrayMsg>| {
+                    apply_and_execute(mut s, move msg, ctrl_tx, upd_req_tx, stop_flag, opts)
+                },
+            )
+            if !keep || std.sync.Shared.with(stop_flag, |flag| flag.load(.Acquire)) {
+                runner.request_quit()
+                break
+            }
+        }
+        std.sync.Shared.with(stop_flag, |flag| flag.store(true, .Release))
+        let _ = ctrl_tx.try_send(.Stop)
+        let _ = upd_req_tx.try_send(.Stop)
+        update_task.join_ok()
+        bridge_task.join_ok()
+    }
+    std.sync.Sink.release(move ctrl_tx)
+    std.sync.Sink.release(move upd_req_tx)
+    std.sync.Channel.release(move ctrl_ch)
+    std.sync.Channel.release(move notice_ch)
+    std.sync.Channel.release(move upd_ch)
+    std.sync.Channel.release(move upd_req_ch)
+    std.sync.Shared.release_atomic(move stop_flag)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        TraySys,
+        TrayHost.Live,
+        ui.WindowHost,
+        ui.desktop.Host.Live,
+    } {
+        let opts = match parse_tray_args(std.os.args()) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 2u8
+            },
+        }
+        if opts.show_help {
+            std.sys.Stdio.write_out(tray_usage_text()) ?? ()
+            return 0u8
+        }
+        if opts.show_version {
+            std.sys.Stdio.write_out("hexstream-tray ${hexstream.VERSION}\n") ?? ()
+            return 0u8
+        }
+        if std.os.target() is .MacOs {
+            if (try hexstream.runtime.resolve_service_log_path()) is .Ok(log_p) {
+                hexstream.runtime.rotate_log_if_oversized(log_p, hexstream.runtime.DEFAULT_SERVICE_LOG_MAX_BYTES)
+            }
+        }
+        let sock_opt: Option<str> = match try hexstream.runtime.resolve_control_sock_path(opts.config_path) {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+        // Single-instance kernel lock held for the full tray lifetime (grace retries wait out kickstart -k).
+        let lock_opt: Option<hexstream.runtime.InstanceLock> = match try hexstream.runtime.resolve_lock_path(opts.config_path) {
+            .Ok(lock_p) => match hexstream.runtime.acquire_instance_lock_with_grace(lock_p, sock_opt.clone(), 10u64) {
+                .Ok(.Some(lk)) => .Some(move lk),
+                .Ok(.None) => {
+                    if sock_opt is .Some(sock_p) {
+                        let _ = hexstream.runtime.poke_running_tray_show(sock_p)
+                    }
+                    return 0u8
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: $err")
+                    return 1u8
+                },
+            },
+            .Err(_) => .None,
+        }
+        defer {
+            if move lock_opt is .Some(lk) {
+                lk.release()
+            }
+        }
+        let login_enabled = hexstream.runtime.is_login_service_enabled()
+        run_tray_loop(opts, login_enabled)
+    }
+}

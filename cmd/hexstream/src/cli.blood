@@ -55,6 +55,19 @@ pub enum CliCommand {
         config_path: Option<str>,
         data_dir: Option<str>,
     },
+    Service {
+        action: hexstream.runtime.ServiceAction,
+        channel_filter: hexstream.ChannelFilter,
+        headless: bool,
+        config_path: Option<str>,
+        state_path: Option<str>,
+        data_dir: Option<str>,
+    },
+    Update {
+        check_only: bool,
+        quiet: bool,
+        restart: bool,
+    },
 }
 
 pub fn usage_text() -> str {
@@ -69,7 +82,9 @@ COMMANDS:
   push     Tail Blood Hex transcripts and push utterances (paired config or <URL>)
   serve    Serve localhost SSE on 127.0.0.1:7742 with token auth & exact CORS
   watch    Stream Blood Hex transcript events as NDJSON to stdout
-  status   Show Blood Hex discovery, local API health, and pairing status
+  status   Show Blood Hex discovery, local API health, pairing, and live bridge status
+  service  Manage login autostart service (launchd on macOS, systemd --user on Linux)
+  update   Check or install the latest verified GitHub release
 
 COMMON OPTIONS:
   --data-dir <PATH>      Override Blood Hex data directory (or HEX_DATA_DIR)
@@ -79,12 +94,14 @@ COMMON OPTIONS:
   --version, -v          Show version information
 
 SUBCOMMAND OPTIONS:
-  pair   --url <URL> --code <CODE> [--label <NAME>] [--allow-http] [--header bearer|x-hexstream-token]
-  run    [--only all|remote|local] [--sse-port <PORT>] [--sse-token <TOKEN>] [--allow-origin <ORIGIN>]...
-  push   [<URL>] [--token <TOKEN>] [--allow-http] [--header bearer|x-hexstream-token]
-         [--only all|remote|local] [--session-id <ID>] [--state-file <PATH>] [--from-start]
-  serve  [--port <PORT>] [--token <TOKEN>] [--allow-origin <ORIGIN>]... [--only all|remote|local] [--from-start]
-  watch  [--session-id <ID>] [--only all|remote|local] [--from-start]
+  pair    --url <URL> --code <CODE> [--label <NAME>] [--allow-http] [--header bearer|x-hexstream-token]
+  run     [--only all|remote|local] [--sse-port <PORT>] [--sse-token <TOKEN>] [--allow-origin <ORIGIN>]...
+  push    [<URL>] [--token <TOKEN>] [--allow-http] [--header bearer|x-hexstream-token]
+          [--only all|remote|local] [--session-id <ID>] [--state-file <PATH>] [--from-start]
+  serve   [--port <PORT>] [--token <TOKEN>] [--allow-origin <ORIGIN>]... [--only all|remote|local] [--from-start]
+  watch   [--session-id <ID>] [--only all|remote|local] [--from-start]
+  service <install|uninstall|status|start|stop|restart> [--only all|remote|local] [--headless]
+  update  [--check] [--quiet] [--restart]
 "
 }
 
@@ -269,6 +286,66 @@ priv fn parse_status(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     .Status { config_path, data_dir }
 }
 
+priv fn parse_service_action(raw: str) -> hexstream.runtime.ServiceAction fails { hexstream.ParseError } {
+    match raw.lower() {
+        "install" => .Install,
+        "uninstall" => .Uninstall,
+        "status" => .Status,
+        "start" => .Start,
+        "stop" => .Stop,
+        "restart" => .Restart,
+        other => fail hexstream.ParseError.new("unknown service action '$other' (expected install, uninstall, status, start, stop, or restart)"),
+    }
+}
+
+priv fn parse_service(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let action_opt: Option<hexstream.runtime.ServiceAction> = .None
+    let channel_filter = hexstream.ChannelFilter.All
+    let headless = false
+    let config_path: Option<str> = .None
+    let state_path: Option<str> = .None
+    let data_dir: Option<str> = .None
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--only" => { channel_filter = parse_channel_filter(take_flag_value(args, i, "--only")?)?; continue(i + 2u64) },
+            "--headless" => { headless = true; continue(i + 1u64) },
+            "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
+            "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
+            "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
+            "--help" | "-h" => return .Help,
+            other => {
+                if !other.starts_with("-") && action_opt is .None {
+                    action_opt = .Some(parse_service_action(other)?)
+                    continue(i + 1u64)
+                }
+                fail hexstream.ParseError.new("unknown flag for service: '$other'")
+            },
+        }
+    }
+    let .Some(action) = action_opt else {
+        fail hexstream.ParseError.new("service requires an action (install|uninstall|status|start|stop|restart)")
+    }
+    .Service { action, channel_filter, headless, config_path, state_path, data_dir }
+}
+
+priv fn parse_update(args: [str]) -> CliCommand fails { hexstream.ParseError } {
+    let check_only = false
+    let quiet = false
+    let restart = false
+    loop (i: u64 = 1u64) {
+        if i >= args.len() { break }
+        match args[i] {
+            "--check" => { check_only = true; continue(i + 1u64) },
+            "--quiet" | "-q" => { quiet = true; continue(i + 1u64) },
+            "--restart" => { restart = true; continue(i + 1u64) },
+            "--help" | "-h" => return .Help,
+            other => fail hexstream.ParseError.new("unknown flag for update: '$other'"),
+        }
+    }
+    .Update { check_only, quiet, restart }
+}
+
 /// Parses CLI arguments (excluding argv[0]).
 pub fn parse_args(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     if args.len() == 0u64 {
@@ -283,6 +360,8 @@ pub fn parse_args(args: [str]) -> CliCommand fails { hexstream.ParseError } {
         "serve" => parse_serve(args)?,
         "watch" => parse_watch(args)?,
         "status" => parse_status(args)?,
+        "service" => parse_service(args)?,
+        "update" => parse_update(args)?,
         other => fail hexstream.ParseError.new("unknown command '$other' (run 'hexstream --help')"),
     }
 }
@@ -358,6 +437,25 @@ pub fn main() -> u8 {
                 }),
             .Status { config_path, data_dir } =>
                 hexstream.runtime.run_status(config_path, data_dir),
+            .Service { action, channel_filter, headless, config_path, state_path, data_dir } =>
+                hexstream.runtime.run_service(hexstream.runtime.ServiceOptions {
+                    action,
+                    channel_filter,
+                    headless,
+                    config_path,
+                    state_path,
+                    data_dir,
+                }),
+            .Update { check_only, quiet, restart } =>
+                provide {
+                    http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+                } {
+                    hexstream.runtime.run_update(hexstream.runtime.UpdateOptions {
+                        check_only,
+                        quiet,
+                        restart,
+                    })
+                },
         }
     }
 }

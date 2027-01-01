@@ -12,10 +12,21 @@ A zero-dependency browser helper lives at [`web/hexstream-input.js`](web/hexstre
 
 ## Workspace Layout
 
-- `pkg/hexstream` — pure core (`deps: []`, `caps: []`): schema (`ChannelFilter`, `Utterance`, `HexHealthStatus`), `std.json` parsers, SIMD `LineDecoder`, `CursorState`, in-process `Sink` trait + `MemorySink` + `FanoutSink`, `Outbox`, `CommandDeduper`, and wire encoders/validators.
-- `pkg/hexstream-runtime` — runtime adapters over `watch`, `http`, `schedule`, and `tls`: read-only discovery, Local HTTP API v6 client (hot-reload on 401/connection error, `started_by_bridge`, HTTP 200 `/health` defaulting `model_loaded` to `true` unless explicitly `false`), recursive `pkg/watch` tailer (with dynamic new-subdir rescan + ephemeral `--from-start`), push client (paired + standalone `<url>`), loopback SSE server (live health updates), control state machine, `0o600` config/state store, and CLI runners.
-- `cmd/hexstream` — CLI binary (`entry: "hexstream.cli.main"`).
+- `pkg/hexstream` — pure core (`deps: []`, `caps: []`): schema (`ChannelFilter`, `Utterance`, `HexHealthStatus`), `std.json` parsers, SIMD `LineDecoder`, `CursorState`, in-process `Sink` trait + `MemorySink` + `FanoutSink`, `Outbox`, `CommandDeduper`, wire encoders/validators, `BridgeLiveState`, launchd/systemd renderers, and release/checksum metadata helpers.
+- `pkg/hexstream-runtime` — runtime adapters over `watch`, `http`, `schedule`, `tls`, `semver`, and `tar`: read-only discovery, Local HTTP API v6 client (hot-reload only when `local-api.json` changes, cached `/capabilities` per `(port, pid)`, `started_by_bridge`), recursive `pkg/watch` tailer (non-spinning backoff when `meetings/` is absent, debounced `state.json` flushes, decoder pruning), push client (paired + standalone `<url>`), loopback SSE server, control state machine, `flock` single-instance lock, mode-`0o600` Unix control socket, `service` manager, pure-Blood `update` client, and CLI runners.
+- `cmd/hexstream` — headless CLI binary (`entry: "hexstream.cli.main"`, zero UI/GPU dependencies).
+- `cmd/hexstream-tray` — macOS menu bar companion (`entry: "hexstream.tray.main"`): embeds `hexstream.runtime` in-process (one single service, no duplicate daemon or `runtime.json`), uses Blood `pkg/ui` + `ui.app.Runner` with a lazy `FloatingPanel` (0 MB Metal/GPU while closed), and a minimal Objective-C `NSStatusItem` shim (`src/tray_mac.m`).
 - `web/hexstream-input.js` — minimal ES module connecting `EventSource` to localhost SSE and inserting final remote utterances into `<textarea>` / `<input>` while preserving human edits and `Ctrl+Z`.
+
+## Install
+
+Download prebuilt release binaries with SHA-256 verification (supports `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`; installs both `hexstream` and `hexstream-tray` on macOS arm64 into `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/calionauta/hexstream.blood/main/install.sh | sh
+```
+
+Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.2.0` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
 
 ## Build & Verify
 
@@ -26,14 +37,14 @@ blood --frozen test
 blood lint
 bandage --fail-on warn
 bandage complexity
-blood build hexstream.cli.main --dev -o ./hexstream
+blood build hexstream.cli.main --release -o ./hexstream
 ./hexstream --help
 ```
 
 ## CLI Usage
 
 ```sh
-# 1. Inspect local Blood Hex discovery, health, and pairing state
+# 1. Inspect local Blood Hex discovery, health, pairing, and live bridge state (via control.sock)
 hexstream status [--data-dir <PATH>] [--config <PATH>]
 
 # 2. Pair with a remote server (writes mode 0600 config.json)
@@ -55,7 +66,30 @@ hexstream serve --port 7742 --allow-origin http://127.0.0.1:3000 [--token <TOKEN
 
 # 6. Tail Blood Hex transcripts as NDJSON to stdout
 hexstream watch [--session-id <ID>] [--only all|remote|local] [--from-start] [--data-dir <PATH>]
+
+# 7. Manage login autostart (1 LaunchAgent on macOS, systemd --user on Linux)
+hexstream service install [--only all|remote|local] [--headless]
+hexstream service <status|start|stop|restart|uninstall>
+
+# 8. Check or install the latest verified GitHub release (pure Blood + SHA-256)
+hexstream update [--check] [--quiet] [--restart]
 ```
+
+## Autostart & macOS Menu Bar
+
+- Running `hexstream service install --only remote` on macOS installs **one single LaunchAgent** (`~/Library/LaunchAgents/io.hexstream.bridge.plist`, `KeepAlive: { SuccessfulExit: false }`, `ThrottleInterval: 10`, logs rotated above 1 MiB at `~/Library/Logs/hexstream/hexstream.log`).
+- When sibling `hexstream-tray` is installed alongside `hexstream`, the LaunchAgent runs `hexstream-tray` with the bridge embedded **in-process** (pass `--headless` to run CLI-only `hexstream run` instead).
+- **Single-instance & zero zombies**: an exclusive kernel lock (`~/.config/hexstream/bridge.lock`, mode `0600`) prevents duplicate bridge instances and is automatically released by the OS on crash or `SIGKILL`. Live status is queried directly from RAM over `~/.config/hexstream/control.sock` (mode `0600`) — zero periodic status-file writes.
+- **Idle footprint**: while the menu bar popover is closed, zero `NSWindow`/Metal surfaces exist (0 MB GPU allocation, ~0% CPU). Clicking the menu bar hexagon icon opens a compact Blood `pkg/ui` popover showing Blood Hex health, paired server, outbox count, `Pause`/`Resume`, `Restart`, `Start at Login`, `Updates`, `Logs`, and `Quit`.
+  - **Pause** keeps the icon in the menu bar (amber/gray) and pauses heartbeats/pushes (stopping any recording started by the bridge).
+  - **Quit** exits cleanly with code `0`, so `launchd` does not respawn it until next login or `hexstream service start` — crashes still auto-restart.
+- On Linux, `hexstream service install` writes `~/.config/systemd/user/hexstream.service` with `Restart=on-failure`.
+
+## Updating
+
+`hexstream update` queries GitHub's latest release API, compares versions with `pkg/semver`, verifies `SHA256SUMS.txt` in constant time (`std.crypto.sha256` + `std.crypto.ct_eq`), extracts the `.tar.gz` archive in pure Blood (`std.compress.gzip` + `pkg/tar`, rejecting path traversal), resolves symlinks, refuses package-manager-owned paths (Homebrew, Nix, Snap, `/usr/bin`), and atomically replaces `hexstream` (plus sibling `hexstream-tray` on macOS) with mode `0755`. Pass `--restart` to restart the installed login service afterward.
+
+The macOS menu bar companion also performs a passive update check every 6 hours and displays an `Update X.Y.Z` button when a newer release exists (never auto-installing without confirmation).
 
 ## Embedding `pkg/hexstream`
 

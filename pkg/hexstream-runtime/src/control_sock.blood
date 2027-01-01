@@ -1,0 +1,241 @@
+namespace hexstream.runtime
+
+pub const CONTROL_SOCK_MAX_REQ_BYTES: u64 = 128u64
+pub const CONTROL_SOCK_MAX_RESP_BYTES: u64 = 65_536u64
+pub const CONTROL_SOCK_POLL_NS: u64 = 5_000_000_000u64
+pub const CONTROL_SOCK_IO_TIMEOUT_NS: u64 = 250_000_000u64
+
+/// Server endpoint listening on a mode-`0o600` Unix Domain Socket (`control.sock`).
+/// Caller MUST hold `InstanceLock` before calling `ControlSocketServer.bind`.
+pub struct ControlSocketServer {
+    listener: std.os.Fd,
+    pub path: str,
+}
+
+/// Removes any stale socket file (caller must hold `InstanceLock`) and binds `sock_path` with mode `0o600`.
+pub fn ControlSocketServer.bind(
+    sock_path: str,
+) -> Result<ControlSocketServer, str> needs { std.os.Libc, std.sys.Fs } {
+    if parent_dir(sock_path) is .Some(parent) {
+        if (try ensure_private_dir(parent)) is .Err(err) {
+            return .Err("failed preparing socket dir for $sock_path: ${err.kind}")
+        }
+    }
+    let _ = try std.sys.Fs.remove(sock_path)
+    match try std.os.unix_listen_with_mode(sock_path, 8i32, 0o600u32) {
+        .Ok(listener) => .Ok(ControlSocketServer { listener, path: sock_path.clone() }),
+        .Err(err) => .Err("failed binding control socket $sock_path: $err"),
+    }
+}
+
+/// Closes the listening socket descriptor and removes the socket file from disk.
+pub fn ControlSocketServer.close(move srv: ControlSocketServer) needs { std.os.Libc, std.sys.Fs } {
+    std.os.close_quiet(move srv.listener)
+    let _ = try std.sys.Fs.remove(srv.path)
+}
+
+priv fn wait_fd_readable(
+    fd: std.os.BorrowedFd,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Poll } {
+    let .Ok(poller) = try std.sys.Poll.open() else {
+        return false
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    let interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, fd, tok, interest)) is .Err(_) {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    match try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) {
+        .Ok(n) => n > 0u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_line_bounded(
+    fd: std.os.Fd,
+    max_bytes: u64,
+) -> str needs { std.os.Libc, std.sys.Poll } {
+    let buf: Vec<u8> = []
+    let scratch: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    while buf.len() < max_bytes {
+        if !wait_fd_readable(fd.borrow(), CONTROL_SOCK_IO_TIMEOUT_NS) {
+            break
+        }
+        let remain = max_bytes - buf.len()
+        let chunk_cap = if remain < 256u64 { remain } else { 256u64 }
+        let n = match try fd.read(mut scratch.items.slice_mut(0u64, chunk_cap)) {
+            .Ok(got) => got,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        let view_n = scratch.view_of()[0u64..n]
+        let nl = std.bytes.find_byte(view_n, 0u64, view_n.len(), '\n')
+        if nl < view_n.len() {
+            buf.push_bytes(view_n[0u64..nl])
+            break
+        }
+        buf.push_bytes(view_n)
+    }
+    match try std.text.from_utf8_slice(buf.view_of()) {
+        .Ok(s) => s.trim(),
+        .Err(_) => "",
+    }
+}
+
+/// Effectful observer notified by the bridge runtime and `control.sock` when UI state changes
+/// or a second launch requests showing the menu bar popover.
+pub shareable service BridgeObserver {
+    fn on_state_changed(state: hexstream.BridgeLiveState)
+    fn on_show_requested()
+}
+
+/// No-op `BridgeObserver` layer used by the headless CLI (`hexstream run`).
+pub layer BridgeObserver.None: BridgeObserver {
+    fn on_state_changed(_state: hexstream.BridgeLiveState) {}
+    fn on_show_requested() {}
+}
+
+priv fn handle_control_conn(
+    move conn: std.os.Fd,
+    live_box: view std.sync.Shared<std.sync.Mutex<hexstream.BridgeLiveState>>,
+) needs { std.os.Libc, std.sys.Poll, BridgeObserver } {
+    defer std.os.close_quiet(move conn)
+    let cmd = read_line_bounded(conn, CONTROL_SOCK_MAX_REQ_BYTES)
+    let reply = match cmd {
+        "status" => {
+            let encoded = std.sync.Shared.with_mutex(live_box, |mut st: hexstream.BridgeLiveState| -> str {
+                hexstream.encode_live_status(st)
+            })
+            "$encoded\n"
+        },
+        "show" => {
+            BridgeObserver.on_show_requested()
+            "ok\n"
+        },
+        _ => "err unknown\n",
+    }
+    let _ = try std.os.write_all(conn, std.bytes.of_str(reply))
+}
+
+/// Briefly connects and closes `sock_path` to wake a blocked `run_control_socket_loop` on shutdown.
+pub fn wake_control_socket(sock_path: str) needs { std.os.Libc } {
+    if sock_path.len() == 0u64 {
+        return
+    }
+    if (try std.os.unix_connect(sock_path)) is .Ok(conn) {
+        std.os.close_quiet(move conn)
+    }
+}
+
+/// Runs the control socket accept loop using a single persistent `Poll` descriptor until
+/// `stop_flag` becomes true. Call `wake_control_socket` after setting `stop_flag` for instant exit.
+pub fn run_control_socket_loop(
+    move srv: ControlSocketServer,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    move live_box: std.sync.Shared<std.sync.Mutex<hexstream.BridgeLiveState>>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Poll, BridgeObserver } {
+    defer srv.close()
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = poller_res else {
+        std.sync.Shared.release_mutex(move live_box)
+        std.sync.Shared.release_atomic(move stop_flag)
+        return
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    let interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, srv.listener.borrow(), tok, interest)) is .Ok(()) {
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            if std.sync.Shared.with(stop_flag, |flag| flag.load(.Acquire)) {
+                break
+            }
+            events.clear()
+            let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(CONTROL_SOCK_POLL_NS))
+            if std.sync.Shared.with(stop_flag, |flag| flag.load(.Acquire)) {
+                break
+            }
+            if wait_res is .Ok(n) && n > 0u64 {
+                if (try std.os.unix_accept(srv.listener)) is .Ok(conn) {
+                    handle_control_conn(move conn, live_box)
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move live_box)
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+priv fn send_control_command(
+    sock_path: str,
+    cmd: str,
+) -> Option<str> needs { std.os.Libc, std.sys.Poll } {
+    let .Ok(conn) = try std.os.unix_connect(sock_path) else {
+        return .None
+    }
+    defer std.os.close_quiet(move conn)
+    let wire = "$cmd\n"
+    if (try std.os.write_all(conn, std.bytes.of_str(wire))) is .Err(_) {
+        return .None
+    }
+    let resp = read_line_bounded(conn, CONTROL_SOCK_MAX_RESP_BYTES)
+    if resp.len() > 0u64 { .Some(resp) } else { .None }
+}
+
+/// Queries the running bridge/tray instance for its in-memory live status snapshot.
+pub fn query_live_bridge_status(
+    sock_path: str,
+) -> Option<hexstream.BridgeLiveState> needs { std.os.Libc, std.sys.Poll } {
+    let .Some(line) = send_control_command(sock_path, "status") else {
+        return .None
+    }
+    match try hexstream.decode_live_status(line) {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+/// Asks an already-running `hexstream-tray` instance to open/focus its popover.
+pub fn poke_running_tray_show(sock_path: str) -> bool needs { std.os.Libc, std.sys.Poll } {
+    match send_control_command(sock_path, "show") {
+        .Some(resp) => resp == "ok",
+        .None => false,
+    }
+}
+
+/// Acquires `lock_path`, retrying briefly when no healthy instance answers `control.sock`
+/// so `launchctl kickstart -k` / `service restart` wait out a graceful shutdown.
+pub fn acquire_instance_lock_with_grace(
+    lock_path: str,
+    sock_path_opt: Option<str>,
+    max_attempts: u64,
+) -> Result<Option<InstanceLock>, str> needs { std.os.Libc, std.sys.Fs, std.sys.Poll, std.tasks.Tasks } {
+    let attempts = if max_attempts == 0u64 { 1u64 } else { max_attempts }
+    loop (i: u64 = 0u64) {
+        match InstanceLock.try_acquire(lock_path) {
+            .Ok(.Some(lk)) => return .Ok(.Some(move lk)),
+            .Err(msg) => return .Err(msg),
+            .Ok(.None) => {
+                if sock_path_opt is .Some(sp) {
+                    if sp.len() > 0u64 && query_live_bridge_status(sp) is .Some(_) {
+                        return .Ok(.None)
+                    }
+                }
+                if i + 1u64 >= attempts {
+                    return .Ok(.None)
+                }
+                let _ = try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })
+                continue(i + 1u64)
+            },
+        }
+    }
+}

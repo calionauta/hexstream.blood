@@ -1,0 +1,471 @@
+namespace hexstream.runtime
+
+pub const DEFAULT_SERVICE_LOG_MAX_BYTES: u64 = 1_048_576u64
+
+/// Action for `hexstream service`.
+@derive(Eq, Show, Copy)
+pub enum ServiceAction {
+    Install,
+    Uninstall,
+    Status,
+    Start,
+    Stop,
+    Restart,
+}
+
+/// Options for `hexstream service`.
+pub struct ServiceOptions {
+    pub action: ServiceAction,
+    pub channel_filter: hexstream.ChannelFilter = .All,
+    pub headless: bool = false,
+    pub config_path: Option<str> = .None,
+    pub state_path: Option<str> = .None,
+    pub data_dir: Option<str> = .None,
+}
+
+/// Resolves the macOS LaunchAgent plist path (`~/Library/LaunchAgents/io.hexstream.bridge.plist`).
+pub fn resolve_launchd_plist_path() -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    let .Some(home) = env_opt("HOME") else {
+        fail hexstream.ParseError.new("HOME environment variable is not set")
+    }
+    join_path(home, "Library/LaunchAgents/${hexstream.SERVICE_LABEL}.plist")
+}
+
+/// Resolves the macOS log file path (`~/Library/Logs/hexstream/hexstream.log`).
+pub fn resolve_service_log_path() -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    let .Some(home) = env_opt("HOME") else {
+        fail hexstream.ParseError.new("HOME environment variable is not set")
+    }
+    join_path(home, "Library/Logs/hexstream/hexstream.log")
+}
+
+/// Resolves the Linux systemd user unit path (`~/.config/systemd/user/hexstream.service`).
+pub fn resolve_systemd_unit_path() -> str needs { std.sys.Env } fails { hexstream.ParseError } {
+    if env_opt("XDG_CONFIG_HOME") is .Some(xdg) {
+        return join_path(xdg, "systemd/user/${hexstream.SYSTEMD_UNIT_NAME}")
+    }
+    let .Some(home) = env_opt("HOME") else {
+        fail hexstream.ParseError.new("HOME environment variable is not set")
+    }
+    join_path(home, ".config/systemd/user/${hexstream.SYSTEMD_UNIT_NAME}")
+}
+
+/// Follows up to 16 symlinks starting from `path` (guarding against cycles).
+pub fn resolve_symlinks(path: str) -> str needs { std.sys.Fs } {
+    let cur = path.clone()
+    let hops: u64 = 0u64
+    while hops < 16u64 {
+        let .Ok(target) = try std.sys.Fs.read_link(cur) else {
+            break
+        }
+        if target.len() == 0u64 {
+            break
+        }
+        cur = if target.starts_with("/") {
+            target
+        } else {
+            match parent_dir(cur) {
+                .Some(parent) => join_path(parent, target),
+                .None => target,
+            }
+        }
+        hops = hops + 1u64
+    }
+    cur
+}
+
+/// Resolves the running executable path cleanly on Linux (`/proc/self/exe`) and macOS (`argv0` + `which`).
+pub fn resolve_self_executable() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if (try std.sys.Fs.read_link("/proc/self/exe")) is .Ok(exe) {
+            if exe.len() > 0u64 {
+                return .Ok(exe)
+            }
+        }
+    }
+    let raw_opt: Option<str> = match std.os.argv0_bytes() {
+        .Some(b) => match try b.to_str() {
+            .Ok(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    let raw = raw_opt ?? "hexstream"
+    let candidate = if raw.starts_with("/") {
+        raw
+    } else if raw.contains("/") {
+        match env_opt("PWD") {
+            .Some(pwd) => join_path(pwd, raw),
+            .None => raw,
+        }
+    } else {
+        match std.sys.which(raw, .BinaryOnly) {
+            .Some(found) => found,
+            .None => return .Err("cannot resolve executable path for '$raw'"),
+        }
+    }
+    .Ok(resolve_symlinks(candidate))
+}
+
+/// Returns `true` when a reaped child process exited cleanly with status code `0`.
+pub fn exit_is_ok(st: std.sys.Exit) -> bool {
+    st is .Code { code: 0u8 }
+}
+
+priv fn build_service_args(opts: ServiceOptions, is_tray: bool) -> Vec<str> {
+    let args: Vec<str> = []
+    if !is_tray {
+        args.push("run")
+    }
+    if opts.channel_filter != .All {
+        args.push("--only")
+        args.push(opts.channel_filter.as_str())
+    }
+    if opts.config_path is .Some(p) {
+        args.push("--config")
+        args.push(p.clone())
+    }
+    if opts.state_path is .Some(p) {
+        args.push("--state")
+        args.push(p.clone())
+    }
+    if opts.data_dir is .Some(p) {
+        args.push("--data-dir")
+        args.push(p.clone())
+    }
+    args
+}
+
+/// Builds a `ServiceSpec` for the current platform, selecting sibling `hexstream-tray` on macOS
+/// unless `opts.headless` is true or the tray binary is absent.
+pub fn build_service_spec(
+    opts: ServiceOptions,
+    exe_path: str,
+    log_path: str,
+    env_path: Option<str>,
+    target_os: std.os.Os,
+) -> hexstream.ServiceSpec needs { std.sys.Fs } {
+    let program_path = exe_path.clone()
+    let is_tray = false
+    if target_os is .MacOs && !opts.headless {
+        if parent_dir(exe_path) is .Some(dir) {
+            let tray_path = join_path(dir, "hexstream-tray")
+            if file_exists(tray_path) {
+                program_path = tray_path
+                is_tray = true
+            }
+        }
+    }
+    let args = build_service_args(opts, is_tray)
+    hexstream.ServiceSpec {
+        label: hexstream.SERVICE_LABEL,
+        program_path,
+        args,
+        log_path: log_path.clone(),
+        is_tray,
+        env_path: env_path.clone(),
+    }
+}
+
+priv fn run_cmd_status(program: str, args: [str]) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => .Ok(out),
+        .Err(err) => .Err("failed running '$program': ${err.kind}"),
+    }
+}
+
+priv fn launchctl_domain() -> Result<str, str> needs { std.sys.Process } {
+    let out = run_cmd_status("id", ["-u"])?
+    let uid = out.stdout.trim()
+    if uid.len() == 0u64 {
+        return .Err("could not determine numeric user id for launchctl")
+    }
+    .Ok("gui/$uid")
+}
+
+priv fn mac_launchctl_install(plist_path: str) -> Result<(), str> needs { std.sys.Process, std.tasks.Tasks } {
+    let domain = launchctl_domain()?
+    let service_target = "$domain/${hexstream.SERVICE_LABEL}"
+    let _ = run_cmd_status("launchctl", ["bootout", service_target])
+    let boot = run_cmd_status("launchctl", ["bootstrap", domain.clone(), plist_path.clone()])?
+    if exit_is_ok(boot.status) {
+        return .Ok(())
+    }
+    // launchd occasionally returns error 5 briefly right after bootout; retry once.
+    let _ = try std.tasks.sleep(std.time.Duration { ns: 300_000_000 })
+    let retry_boot = run_cmd_status("launchctl", ["bootstrap", domain, plist_path.clone()])?
+    if !exit_is_ok(retry_boot.status) {
+        let detail = retry_boot.stderr.trim()
+        return .Err("launchctl bootstrap failed: $detail")
+    }
+    .Ok(())
+}
+
+priv fn mac_launchctl_action(action: ServiceAction, plist_path: str) -> Result<str, str> needs { std.sys.Process, std.tasks.Tasks } {
+    let domain = launchctl_domain()?
+    let target = "$domain/${hexstream.SERVICE_LABEL}"
+    match action {
+        .Uninstall => {
+            let _ = run_cmd_status("launchctl", ["bootout", target])
+            .Ok("uninstalled")
+        },
+        .Start => {
+            let out = run_cmd_status("launchctl", ["bootstrap", domain, plist_path.clone()])?
+            if !exit_is_ok(out.status) {
+                let kick = run_cmd_status("launchctl", ["kickstart", target])?
+                if !exit_is_ok(kick.status) {
+                    return .Err("launchctl start failed: ${kick.stderr.trim()}")
+                }
+            }
+            .Ok("started")
+        },
+        .Stop => {
+            let _ = run_cmd_status("launchctl", ["bootout", target])
+            .Ok("stopped")
+        },
+        .Restart => {
+            let kick = run_cmd_status("launchctl", ["kickstart", "-k", target])?
+            if !exit_is_ok(kick.status) {
+                mac_launchctl_install(plist_path)?
+            }
+            .Ok("restarted")
+        },
+        .Status => {
+            let out = run_cmd_status("launchctl", ["print", target])?
+            if exit_is_ok(out.status) { .Ok("loaded") } else { .Ok("not loaded") }
+        },
+        .Install => .Ok("installed"),
+    }
+}
+
+priv fn linux_systemd_action(action: ServiceAction) -> Result<str, str> needs { std.sys.Process } {
+    let unit = hexstream.SYSTEMD_UNIT_NAME
+    let args: Vec<str> = match action {
+        .Install => {
+            let _ = run_cmd_status("systemctl", ["--user", "daemon-reload"])
+            ["--user", "enable", "--now", unit]
+        },
+        .Uninstall => ["--user", "disable", "--now", unit],
+        .Start => ["--user", "start", unit],
+        .Stop => ["--user", "stop", unit],
+        .Restart => ["--user", "restart", unit],
+        .Status => ["--user", "is-active", unit],
+    }
+    let out = run_cmd_status("systemctl", args)?
+    if action == .Status {
+        let state = out.stdout.trim()
+        return .Ok(if state.len() > 0u64 { state } else { "inactive" })
+    }
+    if !exit_is_ok(out.status) && action != .Uninstall && action != .Stop {
+        return .Err("systemctl failed: ${out.stderr.trim()}")
+    }
+    if action == .Uninstall {
+        let _ = run_cmd_status("systemctl", ["--user", "daemon-reload"])
+    }
+    .Ok(if action == .Install { "installed" } else { "ok" })
+}
+
+/// Returns `true` when the login service definition file exists for the current OS.
+pub fn is_login_service_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    match std.os.target() {
+        .MacOs => match try resolve_launchd_plist_path() {
+            .Ok(p) => file_exists(p),
+            .Err(_) => false,
+        },
+        .Linux => match try resolve_systemd_unit_path() {
+            .Ok(p) => file_exists(p),
+            .Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn write_mac_launchd_plist(opts: ServiceOptions) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let exe_path = resolve_self_executable()?
+    let env_path = env_opt("PATH")
+    let plist_path = match try resolve_launchd_plist_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e.message),
+    }
+    let log_path = match try resolve_service_log_path() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e.message),
+    }
+    if parent_dir(log_path) is .Some(ldir) {
+        let _ = try std.sys.Fs.make_dir_all(ldir)
+    }
+    let spec = build_service_spec(opts, exe_path, log_path, env_path, .MacOs)
+    let plist = hexstream.render_launchd_plist(spec)
+    if (try write_private_atomic(plist_path, std.bytes.of_str(plist))) is .Err(err) {
+        return .Err("failed writing $plist_path: ${err.kind}")
+    }
+    .Ok((plist_path, spec.program_path))
+}
+
+/// Installs the LaunchAgent plist or systemd user unit file and activates it.
+pub fn install_login_service(
+    opts: ServiceOptions,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    match std.os.target() {
+        .MacOs => {
+            let (plist_path, program_path) = write_mac_launchd_plist(opts)?
+            mac_launchctl_install(plist_path)?
+            .Ok("Installed LaunchAgent $plist_path -> $program_path")
+        },
+        .Linux => {
+            let exe_path = resolve_self_executable()?
+            let env_path = env_opt("PATH")
+            let unit_path = match try resolve_systemd_unit_path() {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e.message),
+            }
+            let spec = build_service_spec(opts, exe_path, "", env_path, .Linux)
+            let unit = hexstream.render_systemd_unit(spec)
+            if (try write_atomic_mode(unit_path, std.bytes.of_str(unit), 0o644u32, false)) is .Err(err) {
+                return .Err("failed writing $unit_path: ${err.kind}")
+            }
+            let _ = linux_systemd_action(.Install)?
+            .Ok("Installed systemd user unit $unit_path -> ${spec.program_path}")
+        },
+        _ => .Err("service installation is supported on macOS and Linux only"),
+    }
+}
+
+/// Removes the LaunchAgent plist or systemd user unit first, then stops the running service.
+pub fn uninstall_login_service() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = match try resolve_launchd_plist_path() {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e.message),
+            }
+            let _ = try std.sys.Fs.remove(plist_path)
+            let _ = mac_launchctl_action(.Uninstall, plist_path)
+            .Ok("Uninstalled LaunchAgent $plist_path")
+        },
+        .Linux => {
+            let unit_path = match try resolve_systemd_unit_path() {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e.message),
+            }
+            let _ = try std.sys.Fs.remove(unit_path)
+            let _ = linux_systemd_action(.Uninstall)
+            .Ok("Uninstalled systemd user unit $unit_path")
+        },
+        _ => .Err("service uninstall is supported on macOS and Linux only"),
+    }
+}
+
+/// Toggles login autostart on or off from the in-process macOS tray switch without terminating
+/// or duplicating the currently running tray instance.
+pub fn set_login_service_enabled(
+    enabled: bool,
+    opts: ServiceOptions,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    if std.os.target() is .MacOs {
+        if enabled {
+            let _ = write_mac_launchd_plist(opts)?
+            return .Ok(())
+        }
+        let plist_path = match try resolve_launchd_plist_path() {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e.message),
+        }
+        let _ = try std.sys.Fs.remove(plist_path)
+        return .Ok(())
+    }
+    if enabled {
+        let _ = install_login_service(opts)?
+        return .Ok(())
+    }
+    let _ = uninstall_login_service()?
+    .Ok(())
+}
+
+/// Restarts the installed OS login service if present.
+pub fn restart_login_service() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = match try resolve_launchd_plist_path() {
+                .Ok(p) => p,
+                .Err(e) => return .Err(e.message),
+            }
+            if !file_exists(plist_path) {
+                return .Err("LaunchAgent not installed")
+            }
+            let _ = mac_launchctl_action(.Restart, plist_path)?
+            .Ok(())
+        },
+        .Linux => {
+            let _ = linux_systemd_action(.Restart)?
+            .Ok(())
+        },
+        _ => .Err("service restart is supported on macOS and Linux only"),
+    }
+}
+
+priv fn print_service_status(opts: ServiceOptions) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let installed = is_login_service_enabled()
+    let os_state = match std.os.target() {
+        .MacOs => match try resolve_launchd_plist_path() {
+            .Ok(p) => match mac_launchctl_action(.Status, p) {
+                .Ok(s) => s,
+                .Err(_) => "unknown",
+            },
+            .Err(_) => "unknown",
+        },
+        .Linux => match linux_systemd_action(.Status) {
+            .Ok(s) => s,
+            .Err(_) => "unknown",
+        },
+        _ => "unsupported",
+    }
+    let sock_state = match try resolve_control_sock_path(opts.config_path) {
+        .Ok(sock) => query_live_bridge_status(sock),
+        .Err(_) => Option<hexstream.BridgeLiveState>.None,
+    }
+    let live_str = match sock_state {
+        .Some(st) => "running (pid=${st.pid}, mode=${st.mode}, paused=${st.paused})",
+        .None => "not running",
+    }
+    std.sys.Stdio.write_out("service installed: $installed ($os_state)\nbridge: $live_str\n") ?? ()
+    0u8
+}
+
+/// CLI entry point for `hexstream service <install|uninstall|status|start|stop|restart>`.
+pub fn run_service(
+    opts: ServiceOptions,
+) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if opts.action == .Install {
+        match install_login_service(opts) {
+            .Ok(msg) => { std.sys.Stdio.write_out("$msg\n") ?? (); return 0u8 },
+            .Err(err) => { std.sys.Stdio.eprintln("error: $err"); return 1u8 },
+        }
+    }
+    if opts.action == .Uninstall {
+        match uninstall_login_service() {
+            .Ok(msg) => { std.sys.Stdio.write_out("$msg\n") ?? (); return 0u8 },
+            .Err(err) => { std.sys.Stdio.eprintln("error: $err"); return 1u8 },
+        }
+    }
+    if opts.action == .Status {
+        return print_service_status(opts)
+    }
+    let res: Result<str, str> = match std.os.target() {
+        .MacOs => match try resolve_launchd_plist_path() {
+            .Ok(p) => mac_launchctl_action(opts.action, p),
+            .Err(e) => .Err(e.message),
+        },
+        .Linux => linux_systemd_action(opts.action),
+        _ => .Err("unsupported platform"),
+    }
+    match res {
+        .Ok(msg) => { std.sys.Stdio.write_out("service: $msg\n") ?? (); 0u8 },
+        .Err(err) => { std.sys.Stdio.eprintln("error: $err"); 1u8 },
+    }
+}

@@ -1,0 +1,102 @@
+namespace hexstream.tray
+
+test "derive_visual_state and tooltip map all bridge states cleanly" {
+    let s = hexstream.BridgeLiveState.empty("tray", 10u64)
+    assert derive_visual_state(s) == .Stopped
+    assert derive_tooltip(s) == "Hexstream · Stopped"
+
+    s.bridge_running = true
+    assert derive_visual_state(s) == .Error // not yet connected
+
+    s.connected = true
+    assert derive_visual_state(s) == .Standby
+    assert derive_tooltip(s) == "Hexstream · Standby"
+
+    s.capture_mode = .Active
+    assert derive_visual_state(s) == .Recording
+
+    s.paused = true
+    assert derive_visual_state(s) == .Paused
+
+    s.paused = false
+    s.last_heartbeat_err = "timeout"
+    assert derive_visual_state(s) == .Error
+    assert derive_tooltip(s).contains("timeout")
+}
+
+test "apply_tray_ui_msg handles lazy popover toggle pause restart login update and quit" {
+    let live = hexstream.BridgeLiveState.empty("tray", 10u64)
+    live.bridge_running = true
+    live.connected = true
+    let state = TrayState.new(live, false)
+    assert !state.popover_open
+
+    assert apply_tray_ui_msg(mut state, .TogglePopover { anchor_x: 100.0, anchor_y: 700.0 }) == .None
+    assert state.popover_open
+    assert !state.popover_seen_focus
+    assert state.anchor.x == 100.0
+    assert apply_tray_ui_msg(mut state, .WindowFocusChanged { focused: false }) == .None
+    assert state.popover_open
+    assert apply_tray_ui_msg(mut state, .WindowFocusChanged { focused: true }) == .None
+    assert state.popover_seen_focus
+    assert apply_tray_ui_msg(mut state, .WindowFocusChanged { focused: false }) == .None
+    assert !state.popover_open
+    assert !state.popover_seen_focus
+
+    assert apply_tray_ui_msg(mut state, .TogglePopover { anchor_x: 100.0, anchor_y: 700.0 }) == .None
+    assert state.popover_open
+    assert apply_tray_ui_msg(mut state, .DismissPopover) == .None
+    assert !state.popover_open
+
+    assert apply_tray_ui_msg(mut state, .PauseResume) == .SendBridgeAction { action: .Pause }
+    assert state.live.paused
+    assert apply_tray_ui_msg(mut state, .PauseResume) == .SendBridgeAction { action: .Resume }
+    assert !state.live.paused
+
+    assert apply_tray_ui_msg(mut state, .ToggleLogin) == .SetLoginEnabled { enabled: true }
+    assert state.login_enabled
+
+    let info = hexstream.ReleaseInfo {
+        tag: "v0.2.1",
+        version: "0.2.1",
+        asset_name: "hexstream-aarch64-apple-darwin.tar.gz",
+        asset_url: "https://example.com/a.tar.gz",
+        checksums_url: "https://example.com/SHA256SUMS.txt",
+        html_url: "https://example.com/r",
+    }
+    assert apply_tray_ui_msg(mut state, .PassiveUpdateCheck) == .CheckUpdates
+    assert apply_tray_ui_msg(mut state, .UpdateCheckFinished { result: .Ok(.Some(info.clone())) }) == .None
+    assert state.has_available_update()
+    assert apply_tray_ui_msg(mut state, .ApplyUpdate) == .InstallUpdate { info }
+    assert apply_tray_ui_msg(mut state, .Quit) == .Quit
+}
+
+test "draw_popover renders cleanly in headless Dark mode" {
+    let live = hexstream.BridgeLiveState.empty("tray", 99u64)
+    live.bridge_running = true
+    live.connected = true
+    live.server_url = "https://app.example.com"
+    live.channel_filter = .Remote
+    live.outbox_len = 2u64
+    live.hex_health.hex_running = true
+    live.hex_health.model_loaded = true
+    live.hex_health.model_name = "parakeet"
+    live.hex_health.hex_version = "api-v6"
+    let state = TrayState.new(live, true)
+    state.popover_open = true
+
+    let scene = ui.Scene.new<TrayMsg>(PANEL_W, PANEL_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(
+        state,
+        mut shell,
+        text,
+        |s: TrayState, mut v: ui.View<TrayMsg>| {
+            draw_popover(s, mut v)
+        },
+    )
+    assert shell.presented > 0u64
+    assert scene.node_count() > 0u64
+}

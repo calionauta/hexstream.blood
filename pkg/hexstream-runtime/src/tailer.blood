@@ -6,6 +6,7 @@ pub const MAX_MANIFEST_BYTES: u64 = 65_536u64
 pub const ROLLING_FILENAME: str = "transcript.rolling.ndjson"
 pub const RECONCILED_FILENAME: str = "transcript.ndjson"
 pub const MANIFEST_FILENAME: str = "manifest.json"
+pub const DEFAULT_STATE_FLUSH_DEBOUNCE_MS: i64 = 3_000
 
 priv struct MeetingDecoder {
     meeting_id: str,
@@ -22,6 +23,8 @@ pub struct HexTailer {
     watcher: Option<watch.Watch>,
     persist_state: bool,
     dirty: bool,
+    last_flush_ms: i64,
+    pub flush_debounce_ms: i64,
 }
 
 pub fn HexTailer.new(
@@ -37,6 +40,8 @@ pub fn HexTailer.new(
         watcher: .None,
         persist_state: true,
         dirty: false,
+        last_flush_ms: 0,
+        flush_debounce_ms: DEFAULT_STATE_FLUSH_DEBOUNCE_MS,
     }
 }
 
@@ -50,6 +55,8 @@ pub fn HexTailer.new_ephemeral(meetings_dir: str) -> HexTailer {
         watcher: .None,
         persist_state: false,
         dirty: false,
+        last_flush_ms: 0,
+        flush_debounce_ms: DEFAULT_STATE_FLUSH_DEBOUNCE_MS,
     }
 }
 
@@ -89,14 +96,42 @@ pub fn HexTailer.close(move t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
-/// Flushes dirty cursor state to `state_path` (always outside Blood Hex's data dir).
-pub fn HexTailer.flush_state(mut t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
+/// Flushes dirty cursor state when `force` is true or the debounce window elapsed.
+/// Cuts SSD `fsync` volume dramatically during rapid live transcript appends.
+pub fn HexTailer.maybe_flush_state(
+    mut t: HexTailer,
+    now_ms: i64,
+    force: bool,
+) needs { std.sys.Fs, std.sys.Random } {
     if !t.persist_state || !t.dirty {
+        return
+    }
+    let elapsed_ok = t.last_flush_ms == 0 || now_ms < t.last_flush_ms || (now_ms - t.last_flush_ms >= t.flush_debounce_ms)
+    if !force && !elapsed_ok {
         return
     }
     if (try save_cursor_state(t.state_path, t.state)) is .Ok(()) {
         t.dirty = false
+        t.last_flush_ms = now_ms
     }
+}
+
+/// Releases line decoder buffers for meetings whose final reconciled payload has already been emitted.
+pub fn HexTailer.prune_completed_decoders(mut t: HexTailer) {
+    let kept: Vec<MeetingDecoder> = []
+    for dec in t.decoders {
+        let done = for m in t.state.meetings {
+            if m.meeting_id == dec.meeting_id && m.reconciled_sent {
+                break true
+            }
+        } else {
+            false
+        }
+        if !done {
+            kept.push(dec.clone())
+        }
+    }
+    t.decoders = kept
 }
 
 priv fn get_decoder_index(mut t: HexTailer, meeting_id: str) -> u64 {
@@ -323,6 +358,7 @@ priv fn ingest_completed_meeting(
     )))
     t.state.meetings[cur_idx].reconciled_sent = true
     t.dirty = true
+    t.prune_completed_decoders()
 }
 
 priv fn ingest_meeting_dir(
@@ -381,7 +417,16 @@ pub fn HexTailer.scan_all(
         }
         ingest_meeting_dir(mut t, entry.name, session_id, source_epoch, mut out)
     }
-    t.flush_state()
+    t.maybe_flush_state(now_epoch_ms(), true)
+}
+
+priv fn has_reconciled_event(events: [hexstream.SinkEvent]) -> bool {
+    for ev in events {
+        if ev is .MeetingReconciled(_) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn rescan_watcher(mut t: HexTailer) needs { std.sys.Fs, std.sys.Clock } {
@@ -428,16 +473,18 @@ priv fn handle_watch_events(
 }
 
 /// Waits up to `wait_ms` for OS filesystem notifications from `pkg/watch` (zero busy polling).
-pub fn HexTailer.poll_batch(
+/// Returns `true` when the OS watcher was attached and waited, or `false` when `meetings_dir`
+/// does not exist yet so callers sleep before retrying (preventing 100% CPU spin loops).
+pub fn HexTailer.poll_batch_checked(
     mut t: HexTailer,
     wait_ms: u64,
     session_id: str,
     source_epoch: u64,
     mut out: Vec<hexstream.SinkEvent>,
-) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if t.watcher is .None {
         if !t.attach() {
-            return
+            return false
         }
         t.scan_all(session_id, source_epoch, mut out)
     }
@@ -461,13 +508,15 @@ pub fn HexTailer.poll_batch(
     }
     if need_rescan {
         t.scan_all(session_id, source_epoch, mut out)
-        return
+        return true
     }
     let saw_new_dir = handle_watch_events(mut t, events, session_id, source_epoch, mut out)
     if saw_new_dir {
         rescan_watcher(mut t)
         t.scan_all(session_id, source_epoch, mut out)
-        return
+        return true
     }
-    t.flush_state()
+    let force_flush = has_reconciled_event(out)
+    t.maybe_flush_state(now_epoch_ms(), force_flush)
+    true
 }

@@ -1,5 +1,6 @@
 entry = [
     "hexstream.cli.main",
+    "hexstream.tray.main",
 ]
 
 public_packages = ["hexstream"]
