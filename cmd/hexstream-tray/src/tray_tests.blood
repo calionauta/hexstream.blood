@@ -185,7 +185,7 @@ test "draw_popover passes strict layout, contrast, and bounds audits across all 
     let standby = hexstream.BridgeLiveState.empty("tray", 99u64)
     standby.bridge_running = true
     standby.connected = true
-    standby.server_url = "https://desdobra-app.calionauta.com"
+    standby.server_url = "https://bridge-app.example.com"
     standby.channel_filter = .Remote
     standby.hex_health.hex_running = true
     standby.hex_health.model_loaded = true
@@ -200,7 +200,7 @@ test "draw_popover passes strict layout, contrast, and bounds audits across all 
     rec.bridge_running = true
     rec.connected = true
     rec.capture_mode = .Active
-    rec.server_url = "https://desdobra-app.calionauta.com"
+    rec.server_url = "https://bridge-app.example.com"
     rec.channel_filter = .Remote
     rec.outbox_len = 3u64
     rec.hex_health.hex_running = true
@@ -217,7 +217,7 @@ test "draw_popover passes strict layout, contrast, and bounds audits across all 
     err_live.bridge_running = true
     err_live.connected = false
     err_live.paused = true
-    err_live.server_url = "https://desdobra-app.calionauta.com"
+    err_live.server_url = "https://bridge-app.example.com"
     err_live.last_heartbeat_err = "connection timed out waiting for TLS response from upstream server"
     let s3 = TrayState.new(err_live, false)
     s3.popover_open = true

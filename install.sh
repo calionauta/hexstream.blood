@@ -4,6 +4,12 @@ set -eu
 REPO="${HEXSTREAM_REPO:-calionauta/hexstream.blood}"
 VERSION="${HEXSTREAM_VERSION:-latest}"
 INSTALL_DIR="${HEXSTREAM_INSTALL_DIR:-$HOME/.local/bin}"
+NO_TRAY="${HEXSTREAM_NO_TRAY:-0}"
+
+case "$NO_TRAY" in
+  1|true|TRUE|yes|YES) no_tray=1 ;;
+  *) no_tray=0 ;;
+esac
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -64,7 +70,11 @@ chmod 0755 "${INSTALL_DIR}/hexstream.tmp.$$"
 mv "${INSTALL_DIR}/hexstream.tmp.$$" "${INSTALL_DIR}/hexstream"
 echo "Installed ${INSTALL_DIR}/hexstream"
 
-if [ -f "${tmp}/hexstream-tray" ]; then
+if [ "$no_tray" -eq 1 ]; then
+  if [ -f "${INSTALL_DIR}/hexstream-tray" ]; then
+    echo "Note: existing ${INSTALL_DIR}/hexstream-tray found; remove it for a CLI-only install."
+  fi
+elif [ -f "${tmp}/hexstream-tray" ]; then
   mv "${tmp}/hexstream-tray" "${INSTALL_DIR}/hexstream-tray.tmp.$$"
   chmod 0755 "${INSTALL_DIR}/hexstream-tray.tmp.$$"
   mv "${INSTALL_DIR}/hexstream-tray.tmp.$$" "${INSTALL_DIR}/hexstream-tray"
@@ -87,6 +97,9 @@ fi
 echo "Next steps:"
 if [ -f "$service_file" ]; then
   echo "  ${INSTALL_DIR}/hexstream service restart"
+elif [ "$no_tray" -eq 1 ] && [ "$os" = "Darwin" ]; then
+  echo "  ${INSTALL_DIR}/hexstream pair --url <SERVER_URL> --code <PAIR_CODE>"
+  echo "  ${INSTALL_DIR}/hexstream service install --only remote --headless"
 else
   echo "  ${INSTALL_DIR}/hexstream pair --url <SERVER_URL> --code <PAIR_CODE>"
   echo "  ${INSTALL_DIR}/hexstream service install --only remote"

@@ -668,7 +668,7 @@ test "LocalApiClient sends args.title on meetings.start and args.id on meetings.
         defer std.sync.Shared.release_mutex(move shared)
         provide { MockBloodHexClient(shared) } {
             let client = LocalApiClient.new(tmp.path(), .Dev, .Some(make_test_local_api()))
-            assert client.start_meeting("Desdobra Smoke") == .Ok("1798643814688")
+            assert client.start_meeting("Bridge Smoke") == .Ok("1798643814688")
             assert client.started_by_bridge
             assert client.active_meeting_id == "1798643814688"
 
@@ -684,7 +684,7 @@ test "LocalApiClient sends args.title on meetings.start and args.id on meetings.
             assert !client.started_by_bridge
         }
         shared.with_mutex(|mut st: MockHexState| {
-            assert st.last_start_title == "Desdobra Smoke"
+            assert st.last_start_title == "Bridge Smoke"
             assert st.last_stop_id == "1798643814688"
             assert st.open_bodies == 0u64
         })

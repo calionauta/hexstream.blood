@@ -388,21 +388,36 @@ test "updater checks semver verifies sha256 extracts tar.gz rejects traversal an
         }
         assert std.sync.Shared.with_mutex(bad_state, |mut st: StubReleaseState| st.open_bodies) == 0u64
 
-        let good_state = std.sync.Shared.new_mutex(StubReleaseState {})
-        defer std.sync.Shared.release_mutex(move good_state)
-        provide { StubReleaseBytesClient(good_sums, archive, meta, good_state) } {
+        let cli_only_state = std.sync.Shared.new_mutex(StubReleaseState {})
+        defer std.sync.Shared.release_mutex(move cli_only_state)
+        let tray_path = join_path(real_dir, "hexstream-tray")
+        provide { StubReleaseBytesClient(good_sums, archive.clone(), meta, cli_only_state) } {
             let .Ok(chk) = fetch_latest_release("https://api.github.com", .LinuxX86_64) else {
                 assert false
                 return
             }
             assert apply_release_update(chk.latest, link_cli) is .Ok(())
             assert std.sys.Fs.read_text(real_cli)? == "#!/bin/sh\necho hexstream 9.9.9\n"
-            assert std.sys.Fs.read_text(join_path(real_dir, "hexstream-tray"))? == "#!/bin/sh\necho hexstream-tray 9.9.9\n"
+            assert !file_exists(tray_path)
             let st = std.sys.Fs.stat(real_cli)?
             assert (st.mode & 0o111u16) == 0o111u16
             assert apply_release_update(chk.latest, "/opt/homebrew/Cellar/hexstream/0.2.0/bin/hexstream") is .Err(_)
         }
-        assert std.sync.Shared.with_mutex(good_state, |mut st: StubReleaseState| st.open_bodies) == 0u64
+        assert std.sync.Shared.with_mutex(cli_only_state, |mut st: StubReleaseState| st.open_bodies) == 0u64
+
+        std.sys.Fs.write(tray_path, std.bytes.of_str("old-tray"))?
+        let with_tray_state = std.sync.Shared.new_mutex(StubReleaseState {})
+        defer std.sync.Shared.release_mutex(move with_tray_state)
+        provide { StubReleaseBytesClient(good_sums, archive, meta, with_tray_state) } {
+            let .Ok(chk) = fetch_latest_release("https://api.github.com", .LinuxX86_64) else {
+                assert false
+                return
+            }
+            assert apply_release_update(chk.latest, link_cli) is .Ok(())
+            assert std.sys.Fs.read_text(real_cli)? == "#!/bin/sh\necho hexstream 9.9.9\n"
+            assert std.sys.Fs.read_text(tray_path)? == "#!/bin/sh\necho hexstream-tray 9.9.9\n"
+        }
+        assert std.sync.Shared.with_mutex(with_tray_state, |mut st: StubReleaseState| st.open_bodies) == 0u64
     }
 }
 

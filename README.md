@@ -26,7 +26,20 @@ Download prebuilt release binaries with SHA-256 verification (supports `aarch64-
 curl -fsSL https://raw.githubusercontent.com/calionauta/hexstream.blood/main/install.sh | sh
 ```
 
-Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.2.1` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
+Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.2.2` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
+
+### CLI only (agents and headless)
+
+On macOS arm64, skip installing `hexstream-tray` with `HEXSTREAM_NO_TRAY=1` (Linux builds are already CLI-only with zero UI/GPU dependencies):
+
+```sh
+HEXSTREAM_NO_TRAY=1 curl -fsSL https://raw.githubusercontent.com/calionauta/hexstream.blood/main/install.sh | sh
+hexstream watch --only remote                                              # NDJSON to stdout (no pairing)
+hexstream serve --port 7742 --allow-origin http://127.0.0.1:3000           # localhost SSE
+hexstream push https://hooks.example.com/utterances --only remote          # standalone URL push
+hexstream service install --only remote --headless                         # autostart without menu bar tray
+hexstream update --restart                                                 # updates CLI only when tray is absent
+```
 
 ## Build & Verify
 
@@ -88,7 +101,7 @@ hexstream update [--check] [--quiet] [--restart]
 
 ## Updating
 
-`hexstream update` queries GitHub's latest release API, compares versions with `pkg/semver`, verifies `SHA256SUMS.txt` in constant time (`std.crypto.sha256` + `std.crypto.ct_eq`), extracts the `.tar.gz` archive in pure Blood (`std.compress.gzip` + `pkg/tar`, rejecting path traversal), resolves symlinks, refuses package-manager-owned paths (Homebrew, Nix, Snap, `/usr/bin`), and atomically replaces `hexstream` (plus sibling `hexstream-tray` on macOS) with mode `0755`. Pass `--restart` to restart the installed login service afterward.
+`hexstream update` queries GitHub's latest release API, compares versions with `pkg/semver`, verifies `SHA256SUMS.txt` in constant time (`std.crypto.sha256` + `std.crypto.ct_eq`), extracts the `.tar.gz` archive in pure Blood (`std.compress.gzip` + `pkg/tar`, rejecting path traversal), resolves symlinks, refuses package-manager-owned paths (Homebrew, Nix, Snap, `/usr/bin`), and atomically replaces `hexstream` (plus sibling `hexstream-tray` on macOS only when it is already installed) with mode `0755`. Pass `--restart` to restart the installed login service afterward.
 
 The macOS menu bar companion also performs a passive update check every 6 hours and displays an `Update X.Y.Z` button when a newer release exists (never auto-installing without confirmation).
 
