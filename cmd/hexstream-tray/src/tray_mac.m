@@ -39,8 +39,7 @@ typedef struct {
 } TrayActionEvent;
 
 #define ACTION_QUEUE_CAP 32u
-static const CGFloat kPanelW = 308.0;
-static const CGFloat kPanelH = 268.0;
+static const CGFloat kPanelW = 340.0;
 
 static pthread_mutex_t g_tray_mu = PTHREAD_MUTEX_INITIALIZER;
 static TrayActionEvent g_queue[ACTION_QUEUE_CAP];
@@ -84,25 +83,25 @@ static void enqueue_action(uint32_t action, double ax, double ay) {
     dispatch_async(dispatch_get_main_queue(), ^{ post_ui_wakeup(); });
 }
 
+// Returns (panel_x, panel_top_y) centered below the status bar button so Blood can subtract
+// the dynamic popover height while keeping the top edge glued beneath the menu bar.
 static void compute_panel_anchor(NSStatusBarButton *btn, double *out_x, double *out_y) {
     *out_x = 120.0;
-    *out_y = 600.0;
+    *out_y = 800.0;
     if (!btn || !btn.window) return;
     NSRect btn_screen = [btn.window convertRectToScreen:btn.frame];
     NSScreen *scr = btn.window.screen ?: NSScreen.mainScreen;
     NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-    CGFloat x = btn_screen.origin.x + btn_screen.size.width - kPanelW;
-    CGFloat y = btn_screen.origin.y - kPanelH - 4.0;
-    if (x < vis.origin.x + 8.0) x = vis.origin.x + 8.0;
-    if (x + kPanelW > vis.origin.x + vis.size.width - 8.0) {
-        x = vis.origin.x + vis.size.width - kPanelW - 8.0;
+    CGFloat x = btn_screen.origin.x + (btn_screen.size.width - kPanelW) * 0.5;
+    CGFloat top_y = btn_screen.origin.y - 6.0;
+    if (x < vis.origin.x + 10.0) x = vis.origin.x + 10.0;
+    if (x + kPanelW > vis.origin.x + vis.size.width - 10.0) {
+        x = vis.origin.x + vis.size.width - kPanelW - 10.0;
     }
-    if (y < vis.origin.y + 8.0) y = vis.origin.y + 8.0;
-    if (y + kPanelH > vis.origin.y + vis.size.height - 4.0) {
-        y = vis.origin.y + vis.size.height - kPanelH - 4.0;
-    }
+    CGFloat max_top_y = vis.origin.y + vis.size.height - 6.0;
+    if (top_y > max_top_y) top_y = max_top_y;
     *out_x = (double)x;
-    *out_y = (double)y;
+    *out_y = (double)top_y;
 }
 
 static NSColor *state_dot_color(uint32_t vis) {
@@ -135,6 +134,8 @@ static NSImage *draw_status_image(uint32_t vis, uint32_t has_update) {
         NSColor *stroke_color = use_template ? [NSColor blackColor] : [NSColor labelColor];
         CGContextSetStrokeColorWithColor(ctx, stroke_color.CGColor);
         CGContextSetLineWidth(ctx, 1.5);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
         CGContextAddPath(ctx, hex);
         CGContextStrokePath(ctx);
         CGPathRelease(hex);
