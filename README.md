@@ -26,7 +26,7 @@ Download prebuilt release binaries with SHA-256 verification (supports `aarch64-
 curl -fsSL https://raw.githubusercontent.com/calionauta/hexstream.blood/main/install.sh | sh
 ```
 
-Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.2.2` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
+Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.3.0` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
 
 ### CLI only (agents and headless)
 
@@ -66,35 +66,79 @@ hexstream pair --url https://app.example.com --code hxp_... --label "My Computer
 
 # 3. Run the full paired bridge (SSE commands + 5s heartbeat + watch tailer + HTTP push)
 #    Optionally fan out simultaneously to localhost SSE on 127.0.0.1:<PORT>.
-hexstream run [--only all|remote|local] [--sse-port <PORT>] [--sse-token <TOKEN>] [--allow-origin <ORIGIN>]...
+hexstream run [--only all|remote|local] [--sse-port <PORT>] [--sse-token <TOKEN>] [--allow-origin <ORIGIN>]... [ARCHIVE OPTIONS]
 
 # 4a. Push transcript updates using saved config.json
-hexstream push [--session-id <ID>] [--only all|remote|local] [--from-start]
+hexstream push [--session-id <ID>] [--only all|remote|local] [--from-start] [ARCHIVE OPTIONS]
 
 # 4b. Standalone push directly to a URL (no config.json or control channel required;
 #     refuses cleartext http:// for non-loopback hosts unless --allow-http is passed)
-hexstream push https://hooks.example.com/utterances [--token <TOKEN>] [--header bearer|x-hexstream-token] [--only remote] [--from-start]
+hexstream push https://hooks.example.com/utterances [--token <TOKEN>] [--header bearer|x-hexstream-token] [--only remote] [--from-start] [ARCHIVE OPTIONS]
 
 # 5. Serve localhost SSE for direct browser integration (loopback only, live health probe)
-hexstream serve --port 7742 --allow-origin http://127.0.0.1:3000 [--token <TOKEN>] [--only all|remote|local] [--from-start]
+hexstream serve --port 7742 --allow-origin http://127.0.0.1:3000 [--token <TOKEN>] [--only all|remote|local] [--from-start] [ARCHIVE OPTIONS]
 
 # 6. Tail Blood Hex transcripts as NDJSON to stdout
-hexstream watch [--session-id <ID>] [--only all|remote|local] [--from-start] [--data-dir <PATH>]
+hexstream watch [--session-id <ID>] [--only all|remote|local] [--from-start] [--data-dir <PATH>] [ARCHIVE OPTIONS]
 
 # 7. Manage login autostart (1 LaunchAgent on macOS, systemd --user on Linux)
-hexstream service install [--only all|remote|local] [--headless]
+hexstream service install [--only all|remote|local] [--headless] [ARCHIVE OPTIONS]
 hexstream service <status|start|stop|restart|uninstall>
 
 # 8. Check or install the latest verified GitHub release (pure Blood + SHA-256)
 hexstream update [--check] [--quiet] [--restart]
 ```
 
+## Local Transcript Archiving (Opt-in)
+
+Blood Hex stores raw recordings without external session metadata. `hexstream` supports optional, **disabled-by-default** (`enabled: false`) local archiving of final utterances with crash-safe incremental writes (append + immediate `fsync`, mode `0600` files, `O_NOFOLLOW` symlink refusal).
+
+Add an optional `"archive"` block to `~/.config/hexstream/config.json` (preserved across re-pairing and respected by `hexstream-tray`):
+
+```json
+{
+  "serverUrl": "https://app.example.com",
+  "deviceId": "bdev_...",
+  "token": "...",
+  "archive": {
+    "enabled": true,
+    "dir": "~/.config/hexstream/archive",
+    "format": "both",
+    "template": "{date}_{time}_{session}",
+    "ignorePrefixes": ["txtest_", "demo_"],
+    "channels": "all"
+  }
+}
+```
+
+- `enabled` (`bool`, default `false`) — when `false`, no directory or archive file is created.
+- `dir` (`string`) — destination root (defaults to `<config_dir>/archive` when enabled and empty).
+- `format` (`"md" | "ndjson" | "both"`, default `"md"`) — Markdown uses YAML frontmatter (`date`, `sessionId`, `meetingId`, `channel`, `model`) followed by `- [HH:MM:SS] **role:** text`; NDJSON writes a `session.meta` header line followed by normalized utterance lines.
+- `template` (`string`, default `"{date}_{time}_{session}"`) — supports `{date}`, `{time}`, `{session}`, and `{meeting}`.
+- `ignorePrefixes` (`string[]`, default `[]`) — skips creating files or writing records for any session whose `sessionId` starts with a listed prefix.
+- `channels` (`"all" | "remote" | "local"`, optional) — inherits the bridge's `--only` filter when omitted.
+
+Equivalent CLI flags (available on `run`, `push`, `serve`, `watch`, `service install`, and `hexstream-tray`) override `config.json`:
+
+```sh
+--archive-dir <PATH>                 # Enables archiving and sets target directory
+--archive-format md|ndjson|both      # Overrides output format
+--archive-template <TPL>             # Overrides filename template
+--archive-ignore-prefix <PREFIX>     # Repeatable; skips matching sessionId prefixes
+--archive-channels all|remote|local  # Overrides channel filter (independent of --only)
+```
+
+Safety guarantees:
+- Files are created lazily on the first accepted final utterance of a session and flushed immediately after each append (`sync(.Stable)`), so crashes or network drops never lose committed lines.
+- Templates and untrusted identifiers (`sessionId`, `meetingId`) are strictly validated/sanitized to reject `..`, `/`, `\`, leading `.`, and control bytes; all resulting file paths stay strictly inside `archive.dir`.
+- Blood Hex's own data directory remains strictly read-only.
+
 ## Autostart & macOS Menu Bar
 
 - Running `hexstream service install --only remote` on macOS installs **one single LaunchAgent** (`~/Library/LaunchAgents/io.hexstream.bridge.plist`, `KeepAlive: { SuccessfulExit: false }`, `ThrottleInterval: 10`, logs rotated above 1 MiB at `~/Library/Logs/hexstream/hexstream.log`).
 - When sibling `hexstream-tray` is installed alongside `hexstream`, the LaunchAgent runs `hexstream-tray` with the bridge embedded **in-process** (pass `--headless` to run CLI-only `hexstream run` instead).
 - **Single-instance & zero zombies**: an exclusive kernel lock (`~/.config/hexstream/bridge.lock`, mode `0600`) prevents duplicate bridge instances and is automatically released by the OS on crash or `SIGKILL`. Live status is queried directly from RAM over `~/.config/hexstream/control.sock` (mode `0600`) — zero periodic status-file writes.
-- **Idle footprint**: while the menu bar popover is closed, zero `NSWindow`/Metal surfaces exist (0 MB GPU allocation, ~0% CPU). Clicking the menu bar hexagon icon opens a compact Blood `pkg/ui` Liquid Glass squircle popover (`340` pt wide, dynamic height with zero clipping) showing Blood Hex health & model, paired server, outbox count, `Pause`/`Resume`, `Restart`, `Logs`, `Start at Login`, `Check for Updates`, and `Quit Hexstream` (`⌘Q`).
+- **Idle footprint**: while the menu bar popover is closed, zero `NSWindow`/Metal surfaces exist (0 MB GPU allocation, ~0% CPU). Clicking the menu bar hexagon icon opens a compact Blood `pkg/ui` Liquid Glass squircle popover (`340` pt wide, dynamic height with zero clipping) showing Blood Hex health & model, paired server, outbox count, optional archive path (when enabled), `Pause`/`Resume`, `Restart`, `Logs`, `Start at Login`, `Check for Updates`, and `Quit Hexstream` (`⌘Q`).
   - **Pause** keeps the icon in the menu bar (amber/gray) and pauses heartbeats/pushes (stopping any recording started by the bridge).
   - **Quit** exits cleanly with code `0`, so `launchd` does not respawn it until next login or `hexstream service start` — crashes still auto-restart.
 - On Linux, `hexstream service install` writes `~/.config/systemd/user/hexstream.service` with `Restart=on-failure`.

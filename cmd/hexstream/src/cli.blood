@@ -22,6 +22,7 @@ pub enum CliCommand {
         sse_token: Option<str>,
         allow_origins: Vec<str>,
         channel_filter: hexstream.ChannelFilter,
+        archive: hexstream.ArchiveOverrides,
     },
     Push {
         config_path: Option<str>,
@@ -34,6 +35,7 @@ pub enum CliCommand {
         auth_header: hexstream.AuthHeaderKind,
         channel_filter: hexstream.ChannelFilter,
         from_start: bool,
+        archive: hexstream.ArchiveOverrides,
     },
     Serve {
         data_dir: Option<str>,
@@ -43,6 +45,7 @@ pub enum CliCommand {
         allow_origins: Vec<str>,
         channel_filter: hexstream.ChannelFilter,
         from_start: bool,
+        archive: hexstream.ArchiveOverrides,
     },
     Watch {
         data_dir: Option<str>,
@@ -50,6 +53,7 @@ pub enum CliCommand {
         session_id: str,
         channel_filter: hexstream.ChannelFilter,
         from_start: bool,
+        archive: hexstream.ArchiveOverrides,
     },
     Status {
         config_path: Option<str>,
@@ -62,6 +66,7 @@ pub enum CliCommand {
         config_path: Option<str>,
         state_path: Option<str>,
         data_dir: Option<str>,
+        archive: hexstream.ArchiveOverrides,
     },
     Update {
         check_only: bool,
@@ -92,6 +97,13 @@ COMMON OPTIONS:
   --state <PATH>         Override cursor state file path (or HEXSTREAM_STATE)
   --help, -h             Show this help message
   --version, -v          Show version information
+
+ARCHIVE OPTIONS (opt-in; available on run, push, serve, watch, service install):
+  --archive-dir <PATH>             Enable local archiving and write files under <PATH>
+  --archive-format md|ndjson|both  Archive format (default: md)
+  --archive-template <TPL>         Filename template (default: {date}_{time}_{session})
+  --archive-ignore-prefix <PRE>    Skip sessions whose sessionId starts with <PRE> (repeatable)
+  --archive-channels all|remote|local  Override archived channel filter (defaults to --only)
 
 SUBCOMMAND OPTIONS:
   pair    --url <URL> --code <CODE> [--label <NAME>] [--allow-http] [--header bearer|x-hexstream-token]
@@ -137,6 +149,51 @@ priv fn parse_channel_filter(raw: str) -> hexstream.ChannelFilter fails { hexstr
     }
 }
 
+priv fn parse_archive_format(raw: str) -> hexstream.ArchiveFormat fails { hexstream.ParseError } {
+    match hexstream.ArchiveFormat.from_str(raw) {
+        .Ok(f) => f,
+        .Err(msg) => fail hexstream.ParseError.new(msg),
+    }
+}
+
+priv fn try_parse_archive_flag(
+    args: [str],
+    idx: u64,
+    mut ov: hexstream.ArchiveOverrides,
+) -> Option<u64> fails { hexstream.ParseError } {
+    match args[idx] {
+        "--archive-dir" => {
+            let dir = take_flag_value(args, idx, "--archive-dir")?.trim()
+            if dir.len() == 0u64 {
+                fail hexstream.ParseError.new("--archive-dir must not be empty")
+            }
+            ov.dir = .Some(dir)
+            .Some(2u64)
+        },
+        "--archive-format" => {
+            ov.format = .Some(parse_archive_format(take_flag_value(args, idx, "--archive-format")?)?)
+            .Some(2u64)
+        },
+        "--archive-template" => {
+            ov.template = .Some(hexstream.validate_archive_template(take_flag_value(args, idx, "--archive-template")?)?)
+            .Some(2u64)
+        },
+        "--archive-ignore-prefix" => {
+            let prefix = take_flag_value(args, idx, "--archive-ignore-prefix")?
+            if prefix.len() == 0u64 {
+                fail hexstream.ParseError.new("--archive-ignore-prefix must not be empty")
+            }
+            ov.ignore_prefixes.push(prefix)
+            .Some(2u64)
+        },
+        "--archive-channels" => {
+            ov.channels = .Some(parse_channel_filter(take_flag_value(args, idx, "--archive-channels")?)?)
+            .Some(2u64)
+        },
+        _ => .None,
+    }
+}
+
 priv fn parse_pair(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let url = ""
     let code = ""
@@ -172,8 +229,12 @@ priv fn parse_run(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let sse_token: Option<str> = .None
     let allow_origins: Vec<str> = []
     let channel_filter = hexstream.ChannelFilter.All
+    let archive = hexstream.ArchiveOverrides {}
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
+        if try_parse_archive_flag(args, i, mut archive)? is .Some(step) {
+            continue(i + step)
+        }
         match args[i] {
             "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
             "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
@@ -186,7 +247,7 @@ priv fn parse_run(args: [str]) -> CliCommand fails { hexstream.ParseError } {
             other => fail hexstream.ParseError.new("unknown flag for run: '$other'"),
         }
     }
-    .Run { config_path, state_path, data_dir, sse_port, sse_token, allow_origins, channel_filter }
+    .Run { config_path, state_path, data_dir, sse_port, sse_token, allow_origins, channel_filter, archive }
 }
 
 priv fn parse_push(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -200,8 +261,12 @@ priv fn parse_push(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let auth_header = hexstream.AuthHeaderKind.Bearer
     let channel_filter = hexstream.ChannelFilter.All
     let from_start = false
+    let archive = hexstream.ArchiveOverrides {}
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
+        if try_parse_archive_flag(args, i, mut archive)? is .Some(step) {
+            continue(i + step)
+        }
         match args[i] {
             "--config" => { config_path = .Some(take_flag_value(args, i, "--config")?); continue(i + 2u64) },
             "--state" | "--state-file" => { state_path = .Some(take_flag_value(args, i, args[i])?); continue(i + 2u64) },
@@ -222,7 +287,7 @@ priv fn parse_push(args: [str]) -> CliCommand fails { hexstream.ParseError } {
             },
         }
     }
-    .Push { config_path, state_path, data_dir, session_id, direct_url, token, allow_http, auth_header, channel_filter, from_start }
+    .Push { config_path, state_path, data_dir, session_id, direct_url, token, allow_http, auth_header, channel_filter, from_start, archive }
 }
 
 priv fn parse_serve(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -233,8 +298,12 @@ priv fn parse_serve(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let allow_origins: Vec<str> = []
     let channel_filter = hexstream.ChannelFilter.All
     let from_start = false
+    let archive = hexstream.ArchiveOverrides {}
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
+        if try_parse_archive_flag(args, i, mut archive)? is .Some(step) {
+            continue(i + step)
+        }
         match args[i] {
             "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
             "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
@@ -247,7 +316,7 @@ priv fn parse_serve(args: [str]) -> CliCommand fails { hexstream.ParseError } {
             other => fail hexstream.ParseError.new("unknown flag for serve: '$other'"),
         }
     }
-    .Serve { data_dir, state_path, port, token, allow_origins, channel_filter, from_start }
+    .Serve { data_dir, state_path, port, token, allow_origins, channel_filter, from_start, archive }
 }
 
 priv fn parse_watch(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -256,8 +325,12 @@ priv fn parse_watch(args: [str]) -> CliCommand fails { hexstream.ParseError } {
     let session_id = ""
     let channel_filter = hexstream.ChannelFilter.All
     let from_start = false
+    let archive = hexstream.ArchiveOverrides {}
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
+        if try_parse_archive_flag(args, i, mut archive)? is .Some(step) {
+            continue(i + step)
+        }
         match args[i] {
             "--data-dir" => { data_dir = .Some(take_flag_value(args, i, "--data-dir")?); continue(i + 2u64) },
             "--state" => { state_path = .Some(take_flag_value(args, i, "--state")?); continue(i + 2u64) },
@@ -268,7 +341,7 @@ priv fn parse_watch(args: [str]) -> CliCommand fails { hexstream.ParseError } {
             other => fail hexstream.ParseError.new("unknown flag for watch: '$other'"),
         }
     }
-    .Watch { data_dir, state_path, session_id, channel_filter, from_start }
+    .Watch { data_dir, state_path, session_id, channel_filter, from_start, archive }
 }
 
 priv fn parse_status(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -305,8 +378,12 @@ priv fn parse_service(args: [str]) -> CliCommand fails { hexstream.ParseError } 
     let config_path: Option<str> = .None
     let state_path: Option<str> = .None
     let data_dir: Option<str> = .None
+    let archive = hexstream.ArchiveOverrides {}
     loop (i: u64 = 1u64) {
         if i >= args.len() { break }
+        if try_parse_archive_flag(args, i, mut archive)? is .Some(step) {
+            continue(i + step)
+        }
         match args[i] {
             "--only" => { channel_filter = parse_channel_filter(take_flag_value(args, i, "--only")?)?; continue(i + 2u64) },
             "--headless" => { headless = true; continue(i + 1u64) },
@@ -326,7 +403,7 @@ priv fn parse_service(args: [str]) -> CliCommand fails { hexstream.ParseError } 
     let .Some(action) = action_opt else {
         fail hexstream.ParseError.new("service requires an action (install|uninstall|status|start|stop|restart)")
     }
-    .Service { action, channel_filter, headless, config_path, state_path, data_dir }
+    .Service { action, channel_filter, headless, config_path, state_path, data_dir, archive }
 }
 
 priv fn parse_update(args: [str]) -> CliCommand fails { hexstream.ParseError } {
@@ -394,7 +471,7 @@ pub fn main() -> u8 {
             },
             .Pair { url, code, label, config_path, data_dir, auth_header, allow_http } =>
                 hexstream.runtime.run_pair(url, code, label, config_path, data_dir, auth_header, allow_http),
-            .Run { config_path, state_path, data_dir, sse_port, sse_token, allow_origins, channel_filter } =>
+            .Run { config_path, state_path, data_dir, sse_port, sse_token, allow_origins, channel_filter, archive } =>
                 hexstream.runtime.run_bridge(hexstream.runtime.RunOptions {
                     config_path,
                     state_path,
@@ -403,8 +480,9 @@ pub fn main() -> u8 {
                     sse_token,
                     allow_origins,
                     channel_filter,
+                    archive,
                 }),
-            .Push { config_path, state_path, data_dir, session_id, direct_url, token, allow_http, auth_header, channel_filter, from_start } =>
+            .Push { config_path, state_path, data_dir, session_id, direct_url, token, allow_http, auth_header, channel_filter, from_start, archive } =>
                 hexstream.runtime.run_push(hexstream.runtime.PushOptions {
                     config_path,
                     state_path,
@@ -416,8 +494,9 @@ pub fn main() -> u8 {
                     auth_header,
                     channel_filter,
                     from_start,
+                    archive,
                 }),
-            .Serve { data_dir, state_path, port, token, allow_origins, channel_filter, from_start } =>
+            .Serve { data_dir, state_path, port, token, allow_origins, channel_filter, from_start, archive } =>
                 hexstream.runtime.run_serve(hexstream.runtime.ServeOptions {
                     data_dir,
                     state_path,
@@ -426,18 +505,20 @@ pub fn main() -> u8 {
                     allow_origins,
                     channel_filter,
                     from_start,
+                    archive,
                 }),
-            .Watch { data_dir, state_path, session_id, channel_filter, from_start } =>
+            .Watch { data_dir, state_path, session_id, channel_filter, from_start, archive } =>
                 hexstream.runtime.run_watch(hexstream.runtime.WatchOptions {
                     data_dir,
                     state_path,
                     session_id,
                     channel_filter,
                     from_start,
+                    archive,
                 }),
             .Status { config_path, data_dir } =>
                 hexstream.runtime.run_status(config_path, data_dir),
-            .Service { action, channel_filter, headless, config_path, state_path, data_dir } =>
+            .Service { action, channel_filter, headless, config_path, state_path, data_dir, archive } =>
                 hexstream.runtime.run_service(hexstream.runtime.ServiceOptions {
                     action,
                     channel_filter,
@@ -445,6 +526,7 @@ pub fn main() -> u8 {
                     config_path,
                     state_path,
                     data_dir,
+                    archive,
                 }),
             .Update { check_only, quiet, restart } =>
                 provide {

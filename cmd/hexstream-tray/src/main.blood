@@ -7,6 +7,7 @@ priv struct TrayCliOpts {
     state_path: Option<str> = .None,
     data_dir: Option<str> = .None,
     channel_filter: hexstream.ChannelFilter = .All,
+    archive: hexstream.ArchiveOverrides = hexstream.ArchiveOverrides {},
 }
 
 priv fn take_opt_val(args: [str], i: u64, flag: str) -> Result<str, str> {
@@ -16,10 +17,52 @@ priv fn take_opt_val(args: [str], i: u64, flag: str) -> Result<str, str> {
     .Ok(args[i + 1u64].clone())
 }
 
+priv fn try_parse_tray_archive_flag(
+    args: [str],
+    i: u64,
+    mut ov: hexstream.ArchiveOverrides,
+) -> Result<Option<u64>, str> {
+    match args[i] {
+        "--archive-dir" => {
+            let dir = take_opt_val(args, i, "--archive-dir")?.trim()
+            if dir.len() == 0u64 { return .Err("--archive-dir must not be empty") }
+            ov.dir = .Some(dir)
+            .Ok(.Some(2u64))
+        },
+        "--archive-format" => {
+            let raw = take_opt_val(args, i, "--archive-format")?
+            ov.format = .Some(hexstream.ArchiveFormat.from_str(raw)?)
+            .Ok(.Some(2u64))
+        },
+        "--archive-template" => {
+            let raw = take_opt_val(args, i, "--archive-template")?
+            match try hexstream.validate_archive_template(raw) {
+                .Ok(t) => { ov.template = .Some(t); .Ok(.Some(2u64)) },
+                .Err(e) => .Err(e.message),
+            }
+        },
+        "--archive-ignore-prefix" => {
+            let prefix = take_opt_val(args, i, "--archive-ignore-prefix")?
+            if prefix.len() == 0u64 { return .Err("--archive-ignore-prefix must not be empty") }
+            ov.ignore_prefixes.push(prefix)
+            .Ok(.Some(2u64))
+        },
+        "--archive-channels" => {
+            let raw = take_opt_val(args, i, "--archive-channels")?
+            ov.channels = .Some(hexstream.ChannelFilter.from_str(raw)?)
+            .Ok(.Some(2u64))
+        },
+        _ => .Ok(.None),
+    }
+}
+
 priv fn parse_tray_args(args: [str]) -> Result<TrayCliOpts, str> {
     let opts = TrayCliOpts {}
     loop (i: u64 = 0u64) {
         if i >= args.len() { break }
+        if try_parse_tray_archive_flag(args, i, mut opts.archive)? is .Some(step) {
+            continue(i + step)
+        }
         match args[i] {
             "--help" | "-h" => { opts.show_help = true; continue(i + 1u64) },
             "--version" | "-v" => { opts.show_version = true; continue(i + 1u64) },
@@ -44,6 +87,8 @@ priv fn tray_usage_text() -> str {
 
 USAGE:
   hexstream-tray [--only all|remote|local] [--config <PATH>] [--state <PATH>] [--data-dir <PATH>]
+                 [--archive-dir <PATH>] [--archive-format md|ndjson|both] [--archive-template <TPL>]
+                 [--archive-ignore-prefix <PREFIX>]... [--archive-channels all|remote|local]
 "
 }
 
@@ -145,6 +190,7 @@ priv fn execute_tray_effect(
                 config_path: opts.config_path.clone(),
                 state_path: opts.state_path.clone(),
                 data_dir: opts.data_dir.clone(),
+                archive: opts.archive.clone(),
             }
             if hexstream.runtime.set_login_service_enabled(enabled, svc_opts) is .Err(err) {
                 state.login_enabled = !enabled
@@ -306,6 +352,7 @@ priv fn run_tray_loop(
             state_path: opts.state_path.clone(),
             data_dir: opts.data_dir.clone(),
             channel_filter: opts.channel_filter,
+            archive: opts.archive.clone(),
         },
         mode: "tray",
         use_signals: false,

@@ -7,6 +7,7 @@ pub struct WatchOptions {
     pub session_id: str = "",
     pub channel_filter: hexstream.ChannelFilter = .All,
     pub from_start: bool = false,
+    pub archive: hexstream.ArchiveOverrides = hexstream.ArchiveOverrides {},
 }
 
 /// Options for `hexstream serve`.
@@ -18,6 +19,7 @@ pub struct ServeOptions {
     pub allow_origins: Vec<str> = [],
     pub channel_filter: hexstream.ChannelFilter = .All,
     pub from_start: bool = false,
+    pub archive: hexstream.ArchiveOverrides = hexstream.ArchiveOverrides {},
 }
 
 /// Options for `hexstream push` (supports both saved `config.json` and standalone `<url>` mode).
@@ -32,6 +34,7 @@ pub struct PushOptions {
     pub auth_header: hexstream.AuthHeaderKind = .Bearer,
     pub channel_filter: hexstream.ChannelFilter = .All,
     pub from_start: bool = false,
+    pub archive: hexstream.ArchiveOverrides = hexstream.ArchiveOverrides {},
 }
 
 /// Options for `hexstream run`.
@@ -43,6 +46,7 @@ pub struct RunOptions {
     pub sse_token: Option<str> = .None,
     pub allow_origins: Vec<str> = [],
     pub channel_filter: hexstream.ChannelFilter = .All,
+    pub archive: hexstream.ArchiveOverrides = hexstream.ArchiveOverrides {},
 }
 
 priv struct BridgeRuntimeCtx {
@@ -61,6 +65,8 @@ priv struct PushRuntimeCtx {
     from_start: bool,
     session_id: str,
     channel_filter: hexstream.ChannelFilter,
+    archiver: TranscriptArchiver,
+    model_name: str,
 }
 
 priv fn should_stop(signals: view std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
@@ -175,6 +181,36 @@ priv fn resolve_state_if_needed(override_path: Option<str>, from_start: bool) ->
     }
 }
 
+priv fn init_archiver(
+    base: Option<hexstream.ArchiveConfig>,
+    overrides: hexstream.ArchiveOverrides,
+    inherited_channels: hexstream.ChannelFilter,
+    config_override: Option<str>,
+) -> Option<TranscriptArchiver> needs { std.sys.Env, std.sys.Stdio } {
+    match try TranscriptArchiver.from_config(base, overrides, inherited_channels, config_override) {
+        .Ok(a) => .Some(a),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            .None
+        },
+    }
+}
+
+priv fn record_archive_event(
+    mut archiver: TranscriptArchiver,
+    ev: hexstream.SinkEvent,
+    model_name: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if !archiver.is_enabled() {
+        return
+    }
+    if ev is .Utterance(u) {
+        if archiver.record_utterance(u, model_name) is .Err(err) {
+            std.sys.Stdio.eprintln("warning: $err")
+        }
+    }
+}
+
 /// Pairs with a remote server and writes `0o600` config JSON.
 pub fn run_pair(
     raw_url: str,
@@ -199,6 +235,10 @@ pub fn run_pair(
             return 1u8
         },
     }
+    let prev_archive: Option<hexstream.ArchiveConfig> = match load_config_result(cfg_path) {
+        .Ok(prev) => prev.archive,
+        .Err(_) => .None,
+    }
     let paired = match try pair_device(PairTarget {
         server_url: server_url.clone(),
         code: code.clone(),
@@ -221,6 +261,7 @@ pub fn run_pair(
         auth_header,
         allow_http,
         data_dir: data_dir.clone(),
+        archive: prev_archive,
     }
     if (try save_bridge_config(cfg_path, cfg)) is .Err(err) {
         std.sys.Stdio.eprintln("error: failed to save config to $cfg_path: $err")
@@ -271,6 +312,10 @@ priv fn append_live_bridge_status(
     ob.push("bridgeOutboxLen", std.json.Value.from_u64(live.outbox_len))
     ob.push("bridgePid", std.json.Value.from_u64(live.pid))
     ob.push("bridgeLastError", .Str { value: live.last_heartbeat_err })
+    ob.push("bridgeArchiveEnabled", .Bool { value: live.archive_enabled })
+    if live.archive_enabled {
+        ob.push("bridgeArchiveDir", .Str { value: live.archive_dir })
+    }
 }
 
 /// Prints Blood Hex discovery, health, pairing, and live bridge status as JSON to stdout.
@@ -308,6 +353,20 @@ pub fn run_status(
             ob.push("serverUrl", .Str { value: cfg.server_url })
             ob.push("deviceId", .Str { value: cfg.device_id })
             ob.push("policy", .Str { value: cfg.policy })
+            let arch_enabled = match cfg.archive {
+                .Some(ac) => ac.enabled,
+                .None => false,
+            }
+            ob.push("archiveEnabled", .Bool { value: arch_enabled })
+            if cfg.archive is .Some(ac) && ac.enabled {
+                let resolved_dir = if ac.dir.len() > 0u64 {
+                    expand_tilde_path(ac.dir)
+                } else {
+                    resolve_default_archive_dir(config_override)
+                }
+                ob.push("archiveDir", .Str { value: resolved_dir })
+                ob.push("archiveFormat", .Str { value: ac.format.as_str() })
+            }
         } else {
             ob.push("paired", .Bool { value: false })
         }
@@ -319,8 +378,13 @@ pub fn run_status(
     0u8
 }
 
-priv fn emit_filtered_stdout(events: [hexstream.SinkEvent], filter: hexstream.ChannelFilter) needs { std.sys.Stdio } {
+priv fn emit_filtered_stdout(
+    events: [hexstream.SinkEvent],
+    filter: hexstream.ChannelFilter,
+    mut archiver: TranscriptArchiver,
+) needs { std.sys.Fs, std.sys.Stdio } {
     for ev in events {
+        record_archive_event(mut archiver, ev, "")
         if filter.allows_event(ev) {
             emit_stdout_event(ev)
         }
@@ -331,6 +395,9 @@ priv fn emit_filtered_stdout(events: [hexstream.SinkEvent], filter: hexstream.Ch
 pub fn run_watch(
     opts: WatchOptions,
 ) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(archiver) = init_archiver(.None, opts.archive, opts.channel_filter, .None) else {
+        return 2u8
+    }
     let .Some(disc) = discover_hex(opts.data_dir) else {
         std.sys.Stdio.eprintln("error: Blood Hex data directory not found (pass --data-dir or set HEX_DATA_DIR)")
         return 1u8
@@ -343,7 +410,7 @@ pub fn run_watch(
     let _ = tailer.attach()
     let events: Vec<hexstream.SinkEvent> = []
     tailer.scan_all(opts.session_id, 0u64, mut events)
-    emit_filtered_stdout(events, opts.channel_filter)
+    emit_filtered_stdout(events, opts.channel_filter, mut archiver)
     let batch: Vec<hexstream.SinkEvent> = []
     loop {
         if should_stop(signals) {
@@ -352,7 +419,7 @@ pub fn run_watch(
         batch.clear()
         let attached = tailer.poll_batch_checked(1_000u64, opts.session_id, 0u64, mut batch)
         if batch.len() > 0u64 {
-            emit_filtered_stdout(batch, opts.channel_filter)
+            emit_filtered_stdout(batch, opts.channel_filter, mut archiver)
         }
         if !attached {
             if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 })) is .Err(_) {
@@ -368,14 +435,20 @@ priv fn tailer_to_sse_loop(
     state_path: str,
     from_start: bool,
     channel_filter: hexstream.ChannelFilter,
+    move archive_cfg_box: std.sync.Shared<std.sync.Mutex<hexstream.ResolvedArchiveConfig>>,
+    model_name: str,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, http.SseHub } {
+) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, http.SseHub } {
+    let arch_cfg = std.sync.Shared.with_mutex(archive_cfg_box, |mut c: hexstream.ResolvedArchiveConfig| c.clone())
+    std.sync.Shared.release_mutex(move archive_cfg_box)
+    let archiver = TranscriptArchiver.from_resolved(arch_cfg)
     let tailer = open_tailer(meetings_dir, state_path, from_start)
     defer tailer.close()
     let _ = tailer.attach()
     let initial: Vec<hexstream.SinkEvent> = []
     tailer.scan_all("", 0u64, mut initial)
     for ev in initial {
+        record_archive_event(mut archiver, ev, model_name)
         if channel_filter.allows_event(ev) {
             let _ = publish_sse_event(ev)
         }
@@ -389,6 +462,7 @@ priv fn tailer_to_sse_loop(
         batch.clear()
         let attached = tailer.poll_batch_checked(2_000u64, "", 0u64, mut batch)
         for ev in batch {
+            record_archive_event(mut archiver, ev, model_name)
             if channel_filter.allows_event(ev) {
                 let _ = publish_sse_event(ev)
             }
@@ -481,6 +555,9 @@ priv fn run_bound_server_on_signals_checked(
 pub fn run_serve(
     opts: ServeOptions,
 ) -> u8 needs { std.os.Libc, std.tasks.Tasks, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    let .Some(archiver) = init_archiver(.None, opts.archive, opts.channel_filter, .None) else {
+        return 2u8
+    }
     let .Some((data_dir, meetings_dir, channel, api)) = resolve_hex_paths(opts.data_dir, false) else {
         return 1u8
     }
@@ -497,9 +574,11 @@ pub fn run_serve(
     if initial_health.hex_running && initial_health.model_name.len() == 0u64 {
         probe_client.fetch_capabilities(mut initial_health)
     }
+    let model_name = initial_health.model_name.clone()
     let .Some(signals) = open_stop_signals() else { return 1u8 }
     defer { signals.close() ?? () }
     let stop_flag = std.sync.Shared.new_atomic(false)
+    let archive_cfg_box = std.sync.Shared.new_mutex(archiver.config)
     let run_res: Result<(), str> = try {
         provide {
             http.SseHub.Memory(http.SseHubConfig {}),
@@ -521,7 +600,7 @@ pub fn run_serve(
             }
             scope {
                 let tail_worker = fork {
-                    tailer_to_sse_loop(meetings_dir, state_path, opts.from_start, opts.channel_filter, stop_flag.share())
+                    tailer_to_sse_loop(meetings_dir, state_path, opts.from_start, opts.channel_filter, archive_cfg_box.share(), model_name, stop_flag.share())
                 }
                 let health_worker = fork {
                     serve_health_probe_loop(data_dir, channel, Option<hexstream.LocalApiInfo>.None, stop_flag.share())
@@ -536,6 +615,7 @@ pub fn run_serve(
     } catch {
         std.sys.IoError { kind, .. } => .Err("io error: $kind"),
     }
+    std.sync.Shared.release_mutex(move archive_cfg_box)
     std.sync.Shared.release_atomic(move stop_flag)
     if run_res is .Err(err) {
         std.sys.Stdio.eprintln("error: SSE server failed: $err")
@@ -544,12 +624,32 @@ pub fn run_serve(
     0u8
 }
 
+priv fn probe_archive_model_name(
+    data_dir: str,
+    channel: hexstream.HexChannel,
+    move api: Option<hexstream.LocalApiInfo>,
+    enabled: bool,
+) -> str needs { http.Client, std.sys.Fs } {
+    if !enabled {
+        return ""
+    }
+    let client = LocalApiClient.new(data_dir, channel, move api)
+    let health = client.probe_health_only(.Standby, "")
+    if health.hex_running && health.model_name.len() == 0u64 {
+        client.fetch_capabilities(mut health)
+    }
+    health.model_name
+}
+
 priv fn push_events_into_outbox(
     mut pusher: PushClient,
     events: [hexstream.SinkEvent],
     channel_filter: hexstream.ChannelFilter,
-) needs { http.Client, std.sys.Clock } {
+    mut archiver: TranscriptArchiver,
+    model_name: str,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for ev in events {
+        record_archive_event(mut archiver, ev, model_name)
         if !channel_filter.allows_event(ev) {
             continue
         }
@@ -562,8 +662,11 @@ priv fn push_events_into_outbox(
     let _ = pusher.flush()
 }
 
-priv fn build_push_ctx(opts: PushOptions) -> Result<PushRuntimeCtx, u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn build_push_ctx(opts: PushOptions) -> Result<PushRuntimeCtx, u8> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if opts.direct_url is .Some(raw_url) {
+        let .Some(archiver) = init_archiver(.None, opts.archive, opts.channel_filter, .None) else {
+            return .Err(2u8)
+        }
         let target_url = match try hexstream.validate_server_url(raw_url, opts.allow_http) {
             .Ok(u) => u,
             .Err(err) => {
@@ -571,8 +674,9 @@ priv fn build_push_ctx(opts: PushOptions) -> Result<PushRuntimeCtx, u8> needs { 
                 return .Err(2u8)
             },
         }
-        let .Some((_, meetings_dir, _, _)) = resolve_hex_paths(opts.data_dir, true) else { return .Err(1u8) }
+        let .Some((data_dir, meetings_dir, channel, api)) = resolve_hex_paths(opts.data_dir, true) else { return .Err(1u8) }
         let .Some(state_path) = resolve_state_if_needed(opts.state_path, opts.from_start) else { return .Err(1u8) }
+        let model_name = probe_archive_model_name(data_dir, channel, move api, archiver.is_enabled())
         let tok_opt: Option<std.Redacted<str>> = match opts.token {
             .Some(t) => if t.len() > 0u64 { .Some(std.Redacted.new(t.clone())) } else { .None },
             .None => .None,
@@ -585,11 +689,17 @@ priv fn build_push_ctx(opts: PushOptions) -> Result<PushRuntimeCtx, u8> needs { 
             from_start: opts.from_start,
             session_id: opts.session_id.clone(),
             channel_filter: opts.channel_filter,
+            archiver,
+            model_name,
         })
     }
     let .Some(ctx) = load_bridge_runtime_ctx(opts.config_path, opts.state_path, opts.data_dir, true) else {
         return .Err(1u8)
     }
+    let .Some(archiver) = init_archiver(ctx.cfg.archive, opts.archive, opts.channel_filter, opts.config_path) else {
+        return .Err(2u8)
+    }
+    let model_name = probe_archive_model_name(ctx.data_dir, ctx.channel, move ctx.api, archiver.is_enabled())
     let tok_copy = std.Redacted.new(std.Redacted.expose(ctx.cfg.token).to_owned())
     let pusher = PushClient.new(ctx.cfg.server_url, move tok_copy, ctx.cfg.auth_header)
     .Ok(PushRuntimeCtx {
@@ -599,6 +709,8 @@ priv fn build_push_ctx(opts: PushOptions) -> Result<PushRuntimeCtx, u8> needs { 
         from_start: opts.from_start,
         session_id: opts.session_id.clone(),
         channel_filter: opts.channel_filter,
+        archiver,
+        model_name,
     })
 }
 
@@ -617,7 +729,7 @@ pub fn run_push(
     let _ = tailer.attach()
     let initial: Vec<hexstream.SinkEvent> = []
     tailer.scan_all(ctx.session_id, 0u64, mut initial)
-    push_events_into_outbox(mut ctx.pusher, initial, ctx.channel_filter)
+    push_events_into_outbox(mut ctx.pusher, initial, ctx.channel_filter, mut ctx.archiver, ctx.model_name)
     let batch: Vec<hexstream.SinkEvent> = []
     loop {
         if should_stop(signals) {
@@ -626,7 +738,7 @@ pub fn run_push(
         batch.clear()
         let attached = tailer.poll_batch_checked(1_000u64, ctx.session_id, 0u64, mut batch)
         if batch.len() > 0u64 || !ctx.pusher.outbox.is_empty() {
-            push_events_into_outbox(mut ctx.pusher, batch, ctx.channel_filter)
+            push_events_into_outbox(mut ctx.pusher, batch, ctx.channel_filter, mut ctx.archiver, ctx.model_name)
         }
         if !attached {
             if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 })) is .Err(_) {
@@ -696,10 +808,27 @@ priv fn bridge_sse_worker(
     std.sync.Shared.release_atomic(move stop)
 }
 
+priv fn should_forward_tail_event(
+    ev: hexstream.SinkEvent,
+    channel_filter: hexstream.ChannelFilter,
+    archive_enabled: bool,
+    archive_channels: hexstream.ChannelFilter,
+) -> (bool, bool) {
+    let want_stream = channel_filter.allows_event(ev)
+    let want_archive = if archive_enabled && ev is .Utterance(u) {
+        archive_channels.allows_role(u.role)
+    } else {
+        false
+    }
+    (want_stream, want_stream || want_archive)
+}
+
 priv fn bridge_tailer_worker(
     meetings_dir: str,
     state_path: str,
     channel_filter: hexstream.ChannelFilter,
+    archive_enabled: bool,
+    archive_channels: hexstream.ChannelFilter,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move session_box: std.sync.Shared<std.sync.Mutex<(str, u64)>>,
     move sink: std.sync.Sink<hexstream.SinkEvent>,
@@ -711,8 +840,11 @@ priv fn bridge_tailer_worker(
     let initial: Vec<hexstream.SinkEvent> = []
     tailer.scan_all(init_sid, init_epoch, mut initial)
     for ev in initial {
-        if channel_filter.allows_event(ev) {
+        let (want_stream, want_send) = should_forward_tail_event(ev, channel_filter, archive_enabled, archive_channels)
+        if want_stream {
             let _ = publish_sse_event(ev)
+        }
+        if want_send {
             let _ = sink.try_send(ev.clone())
         }
     }
@@ -726,8 +858,11 @@ priv fn bridge_tailer_worker(
         batch.clear()
         let attached = tailer.poll_batch_checked(2_000u64, sid, epoch, mut batch)
         for ev in batch {
-            if channel_filter.allows_event(ev) {
+            let (want_stream, want_send) = should_forward_tail_event(ev, channel_filter, archive_enabled, archive_channels)
+            if want_stream {
                 let _ = publish_sse_event(ev)
+            }
+            if want_send {
                 let _ = sink.try_send(ev.clone())
             }
         }
@@ -740,39 +875,64 @@ priv fn bridge_tailer_worker(
     std.sync.Shared.release_atomic(move stop)
 }
 
+priv fn sync_capture_health(
+    mut st: BridgeLoopState,
+    ctrl: BridgeController,
+    local_api: LocalApiClient,
+    session_box: view std.sync.Shared<std.sync.Mutex<(str, u64)>>,
+) needs { http.SseHub, SseServerState } {
+    st.last_health.capture_mode = ctrl.capture_mode
+    st.last_health.active_meeting_id = local_api.active_meeting_id.clone()
+    if SseServerState.update_health(st.last_health) {
+        let _ = publish_sse_event(.Health(st.last_health.clone()))
+    }
+    std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
+        p.0 = ctrl.bound_session_id.clone()
+        p.1 = ctrl.source_epoch
+    })
+}
+
 priv fn drain_bridge_commands(
     cmd_ch: view std.sync.Channel<hexstream.BridgeCommand>,
     mut ctrl: BridgeController,
     mut local_api: LocalApiClient,
+    mut st: BridgeLoopState,
     session_box: view std.sync.Shared<std.sync.Mutex<(str, u64)>>,
-) needs { http.Client, std.sys.Fs } {
+) -> bool needs { http.Client, std.sys.Fs, http.SseHub, SseServerState } {
+    let applied_any = false
     loop {
         match cmd_ch.try_recv() {
             .Ok(cmd) => {
-                let _ = ctrl.apply_command(cmd, mut local_api)
-                std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
-                    p.0 = ctrl.bound_session_id.clone()
-                    p.1 = ctrl.source_epoch
-                })
+                if ctrl.apply_command(cmd, mut local_api) {
+                    applied_any = true
+                    sync_capture_health(mut st, ctrl, local_api, session_box)
+                }
             },
             _ => break,
         }
     }
+    applied_any
 }
 
 priv fn drain_bridge_events(
     ev_ch: view std.sync.Channel<hexstream.SinkEvent>,
     mut pusher: PushClient,
+    channel_filter: hexstream.ChannelFilter,
+    mut archiver: TranscriptArchiver,
+    model_name: str,
     paused: bool,
-) -> bool needs { http.Client, std.sys.Clock } {
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let pending = false
     loop {
         match ev_ch.try_recv() {
             .Ok(ev) => {
                 match ev {
                     .Utterance(u) => {
-                        pusher.enqueue(.Utterance(u))
-                        pending = true
+                        record_archive_event(mut archiver, .Utterance(u.clone()), model_name)
+                        if channel_filter.allows_role(u.role) {
+                            pusher.enqueue(.Utterance(u))
+                            pending = true
+                        }
                     },
                     .MeetingReconciled(r) => {
                         pusher.enqueue(.Reconciled(r))
@@ -808,6 +968,8 @@ priv fn build_initial_live_state(
     mode: str,
     cfg: BridgeConfig,
     channel_filter: hexstream.ChannelFilter,
+    archive_enabled: bool,
+    archive_dir: str,
     started_at_ms: i64,
 ) -> hexstream.BridgeLiveState {
     let st = hexstream.BridgeLiveState.empty(mode, std.os.current_pid().to_u64())
@@ -816,6 +978,8 @@ priv fn build_initial_live_state(
     st.server_url = cfg.server_url.clone()
     st.device_id = cfg.device_id.clone()
     st.channel_filter = channel_filter
+    st.archive_enabled = archive_enabled
+    st.archive_dir = archive_dir.clone()
     st
 }
 
@@ -907,6 +1071,8 @@ priv fn snapshot_from_loop(
         bound_session_id: ctrl.bound_session_id.clone(),
         hex_health: st.last_health.clone(),
         available_update: .None,
+        archive_enabled: spec.archive_enabled,
+        archive_dir: spec.archive_dir.clone(),
     }
 }
 
@@ -927,10 +1093,7 @@ priv fn run_bridge_heartbeat(
                 st.last_hb_ok_ms = now_ms
                 st.last_hb_err = ""
                 ctrl.apply_heartbeat_response(hb_resp, mut local_api)
-                std.sync.Shared.with_mutex(session_box, |mut p: (str, u64)| {
-                    p.0 = ctrl.bound_session_id.clone()
-                    p.1 = ctrl.source_epoch
-                })
+                sync_capture_health(mut st, ctrl, local_api, session_box)
             },
             .Err(err) => {
                 st.connected = false
@@ -946,6 +1109,9 @@ priv struct BridgeLoopSpec {
     meetings_dir: str,
     state_path: str,
     channel_filter: hexstream.ChannelFilter,
+    archive_enabled: bool,
+    archive_dir: str,
+    archive_channels: hexstream.ChannelFilter,
     mode: str,
     started_at_ms: i64,
     channel: hexstream.HexChannel,
@@ -955,6 +1121,7 @@ priv struct BridgeLoopSpec {
 priv struct BridgeClients {
     local_api: LocalApiClient,
     pusher: PushClient,
+    archiver: TranscriptArchiver,
 }
 
 priv fn run_bridge_loop(
@@ -980,8 +1147,9 @@ priv fn run_bridge_loop(
     let session_box = std.sync.Shared.new_mutex(("", 0u64))
     let cmd_ch = std.sync.Channel.new<hexstream.BridgeCommand>(128u64)
     let ev_ch = std.sync.Channel.new<hexstream.SinkEvent>(512u64)
+    let init_health = probe_and_sync_health(mut clients.local_api, ctrl.capture_mode, ctrl.last_command_id)
     let loop_st = BridgeLoopState {
-        last_health: hexstream.HexHealthStatus.default(spec.channel),
+        last_health: init_health,
         started_at_ms: spec.started_at_ms,
         mode: spec.mode.clone(),
     }
@@ -1001,6 +1169,8 @@ priv fn run_bridge_loop(
                 spec.meetings_dir,
                 spec.state_path,
                 spec.channel_filter,
+                spec.archive_enabled,
+                spec.archive_channels,
                 stop_flag.share(),
                 session_box.share(),
                 ev_ch.sink(),
@@ -1014,15 +1184,24 @@ priv fn run_bridge_loop(
             if drain_control_actions(ctrl_rx, mut loop_st, mut clients.local_api) {
                 break
             }
-            if !loop_st.paused {
-                drain_bridge_commands(cmd_ch, mut ctrl, mut clients.local_api, session_box)
+            let saw_cmd = if !loop_st.paused {
+                drain_bridge_commands(cmd_ch, mut ctrl, mut clients.local_api, mut loop_st, session_box)
+            } else {
+                false
             }
-            let saw_ev = drain_bridge_events(ev_ch, mut clients.pusher, loop_st.paused)
+            let saw_ev = drain_bridge_events(
+                ev_ch,
+                mut clients.pusher,
+                spec.channel_filter,
+                mut clients.archiver,
+                loop_st.last_health.model_name,
+                loop_st.paused,
+            )
             let now_ms = now_epoch_ms()
             if now_ms - loop_st.last_hb_ms >= hb_interval || loop_st.last_hb_ms == 0 {
                 run_bridge_heartbeat(now_ms, mut loop_st, mut ctrl, mut clients.local_api, mut clients.pusher, session_box)
                 sync_live_snapshot(live_box, snapshot_from_loop(spec, ctrl, loop_st, clients.pusher.outbox.len()))
-            } else if saw_ev || clients.pusher.outbox.len() > 0u64 {
+            } else if saw_cmd || saw_ev || clients.pusher.outbox.len() > 0u64 {
                 sync_live_snapshot(live_box, snapshot_from_loop(spec, ctrl, loop_st, clients.pusher.outbox.len()))
             }
             // Adaptive sleep cuts idle wakeups 5x-10x while keeping active capture responsive.
@@ -1169,6 +1348,9 @@ pub fn run_bridge_session(
     let .Some(ctx) = load_bridge_runtime_ctx(opts.config_path, opts.state_path, opts.data_dir, false) else {
         return 1u8
     }
+    let .Some(archiver) = init_archiver(ctx.cfg.archive, opts.archive, opts.channel_filter, opts.config_path) else {
+        return 2u8
+    }
     let sock_path: str = if session_opts.enable_control_sock {
         match try resolve_control_sock_path(opts.config_path) {
             .Ok(p) => p,
@@ -1206,13 +1388,23 @@ pub fn run_bridge_session(
     let BridgeRuntimeCtx { cfg, state_path, data_dir, meetings_dir, channel, api } = move ctx
     let local_api = LocalApiClient.new(data_dir, channel, move api)
     let started_at_ms = now_epoch_ms()
-    let init_live = build_initial_live_state(session_opts.mode, cfg, opts.channel_filter, started_at_ms)
+    let archive_enabled = archiver.is_enabled()
+    let archive_dir = archiver.config.dir.clone()
+    let archive_channels = archiver.config.channels
+    let init_live = build_initial_live_state(
+        session_opts.mode,
+        cfg,
+        opts.channel_filter,
+        archive_enabled,
+        archive_dir,
+        started_at_ms,
+    )
     let live_box = std.sync.Shared.new_mutex(init_live.clone())
     defer std.sync.Shared.release_mutex(move live_box)
     BridgeObserver.on_state_changed(init_live)
     let tok_copy = std.Redacted.new(std.Redacted.expose(cfg.token).to_owned())
     let pusher = PushClient.new(cfg.server_url, move tok_copy, cfg.auth_header)
-    let clients = BridgeClients { local_api, pusher }
+    let clients = BridgeClients { local_api, pusher, archiver }
     defer {
         let _ = clients.local_api.stop_meeting_if_started()
     }
@@ -1222,6 +1414,9 @@ pub fn run_bridge_session(
         meetings_dir,
         state_path,
         channel_filter: opts.channel_filter,
+        archive_enabled,
+        archive_dir,
+        archive_channels,
         mode: session_opts.mode.clone(),
         started_at_ms,
         channel,
