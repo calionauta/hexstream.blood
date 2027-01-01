@@ -26,7 +26,7 @@ Download prebuilt release binaries with SHA-256 verification (supports `aarch64-
 curl -fsSL https://raw.githubusercontent.com/calionauta/hexstream.blood/main/install.sh | sh
 ```
 
-Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.2.0` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
+Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.2.1` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
 
 ## Build & Verify
 
@@ -81,7 +81,7 @@ hexstream update [--check] [--quiet] [--restart]
 - Running `hexstream service install --only remote` on macOS installs **one single LaunchAgent** (`~/Library/LaunchAgents/io.hexstream.bridge.plist`, `KeepAlive: { SuccessfulExit: false }`, `ThrottleInterval: 10`, logs rotated above 1 MiB at `~/Library/Logs/hexstream/hexstream.log`).
 - When sibling `hexstream-tray` is installed alongside `hexstream`, the LaunchAgent runs `hexstream-tray` with the bridge embedded **in-process** (pass `--headless` to run CLI-only `hexstream run` instead).
 - **Single-instance & zero zombies**: an exclusive kernel lock (`~/.config/hexstream/bridge.lock`, mode `0600`) prevents duplicate bridge instances and is automatically released by the OS on crash or `SIGKILL`. Live status is queried directly from RAM over `~/.config/hexstream/control.sock` (mode `0600`) — zero periodic status-file writes.
-- **Idle footprint**: while the menu bar popover is closed, zero `NSWindow`/Metal surfaces exist (0 MB GPU allocation, ~0% CPU). Clicking the menu bar hexagon icon opens a compact Blood `pkg/ui` popover showing Blood Hex health, paired server, outbox count, `Pause`/`Resume`, `Restart`, `Start at Login`, `Updates`, `Logs`, and `Quit`.
+- **Idle footprint**: while the menu bar popover is closed, zero `NSWindow`/Metal surfaces exist (0 MB GPU allocation, ~0% CPU). Clicking the menu bar hexagon icon opens a compact Blood `pkg/ui` Liquid Glass squircle popover (`340` pt wide, dynamic height with zero clipping) showing Blood Hex health & model, paired server, outbox count, `Pause`/`Resume`, `Restart`, `Logs`, `Start at Login`, `Check for Updates`, and `Quit Hexstream` (`⌘Q`).
   - **Pause** keeps the icon in the menu bar (amber/gray) and pauses heartbeats/pushes (stopping any recording started by the bridge).
   - **Quit** exits cleanly with code `0`, so `launchd` does not respawn it until next login or `hexstream service start` — crashes still auto-restart.
 - On Linux, `hexstream service install` writes `~/.config/systemd/user/hexstream.service` with `Restart=on-failure`.

@@ -346,8 +346,8 @@ test "updater checks semver verifies sha256 extracts tar.gz rejects traversal an
     assert is_newer_version("0.2.0", "0.2.0") == .Ok(false)
     assert is_newer_version("0.3.0", "0.2.9") == .Ok(false)
 
-    let cli_payload = std.bytes.of_str("#!/bin/sh\necho hexstream 0.2.1\n")
-    let tray_payload = std.bytes.of_str("#!/bin/sh\necho hexstream-tray 0.2.1\n")
+    let cli_payload = std.bytes.of_str("#!/bin/sh\necho hexstream 9.9.9\n")
+    let tray_payload = std.bytes.of_str("#!/bin/sh\necho hexstream-tray 9.9.9\n")
     let archive = make_test_release_tar_gz(cli_payload.view_of(), .Some(tray_payload.view_of()))
     let good_sha = std.enc.hex_str(std.crypto.sha256(archive.view_of())).lower()
     assert verify_sha256_hex(archive.view_of(), good_sha)
@@ -371,7 +371,7 @@ test "updater checks semver verifies sha256 extracts tar.gz rejects traversal an
         std.sys.Fs.write(real_cli, std.bytes.of_str("old"))?
         std.sys.Fs.symlink(real_cli, link_cli)?
 
-        let meta = r#"{"tag_name":"v0.2.1","html_url":"https://example.com/r","assets":[{"name":"hexstream-x86_64-unknown-linux-gnu.tar.gz","browser_download_url":"https://example.com/hexstream-x86_64-unknown-linux-gnu.tar.gz"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.com/SHA256SUMS.txt"}]}"#
+        let meta = r#"{"tag_name":"v9.9.9","html_url":"https://example.com/r","assets":[{"name":"hexstream-x86_64-unknown-linux-gnu.tar.gz","browser_download_url":"https://example.com/hexstream-x86_64-unknown-linux-gnu.tar.gz"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.com/SHA256SUMS.txt"}]}"#
         let good_sums = "$good_sha  hexstream-x86_64-unknown-linux-gnu.tar.gz\n"
         let bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  hexstream-x86_64-unknown-linux-gnu.tar.gz\n"
 
@@ -396,8 +396,8 @@ test "updater checks semver verifies sha256 extracts tar.gz rejects traversal an
                 return
             }
             assert apply_release_update(chk.latest, link_cli) is .Ok(())
-            assert std.sys.Fs.read_text(real_cli)? == "#!/bin/sh\necho hexstream 0.2.1\n"
-            assert std.sys.Fs.read_text(join_path(real_dir, "hexstream-tray"))? == "#!/bin/sh\necho hexstream-tray 0.2.1\n"
+            assert std.sys.Fs.read_text(real_cli)? == "#!/bin/sh\necho hexstream 9.9.9\n"
+            assert std.sys.Fs.read_text(join_path(real_dir, "hexstream-tray"))? == "#!/bin/sh\necho hexstream-tray 9.9.9\n"
             let st = std.sys.Fs.stat(real_cli)?
             assert (st.mode & 0o111u16) == 0o111u16
             assert apply_release_update(chk.latest, "/opt/homebrew/Cellar/hexstream/0.2.0/bin/hexstream") is .Err(_)

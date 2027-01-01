@@ -1,7 +1,17 @@
 namespace hexstream.tray
 
-pub const PANEL_W: f32 = 308.0
-pub const PANEL_H: f32 = 268.0
+pub const PANEL_W: f32 = 340.0
+pub const PANEL_BASE_H: f32 = 368.0
+pub const PANEL_CORNER_R: f32 = 16.0
+
+priv const UPDATE_BANNER_EXTRA_H: f32 = 52.0
+priv const OUTBOX_ROW_EXTRA_H: f32 = 24.0
+priv const NOTICE_BOX_EXTRA_H: f32 = 46.0
+priv const DETAIL_FIT_COLS: u64 = 40u64
+priv const NOTICE_FIT_COLS: u64 = 38u64
+priv const SWITCH_W: f32 = 34.0
+priv const SWITCH_H: f32 = 19.0
+priv const SWITCH_THUMB: f32 = 15.0
 
 /// Visual state mapped to the menu bar icon color/badge and popover status pill.
 @derive(Eq, Show, Copy)
@@ -30,16 +40,6 @@ pub fn TrayVisualState.label(v: TrayVisualState) -> str {
         .Standby => "Standby",
         .Recording => "Recording",
         .Error => "Error",
-    }
-}
-
-pub fn TrayVisualState.badge_tone(v: TrayVisualState) -> ui.kit.BadgeTone {
-    match v {
-        .Stopped => .Neutral,
-        .Paused => .Warn,
-        .Standby => .Ok,
-        .Recording => .Danger,
-        .Error => .Warn,
     }
 }
 
@@ -123,11 +123,13 @@ pub enum TrayEffect {
 }
 
 /// Immutable-friendly state snapshot rendered by `draw_popover`.
+/// `anchor` stores `(panel_x, panel_top_y)` so dynamic height stays glued beneath the menu bar.
 pub struct TrayState {
     pub live: hexstream.BridgeLiveState,
     pub popover_open: bool = false,
     pub popover_seen_focus: bool = false,
-    pub anchor: ui.app.Point = ui.app.Point { x: 120.0, y: 600.0 },
+    pub popover_glass_ready: bool = false,
+    pub anchor: ui.app.Point = ui.app.Point { x: 120.0, y: 800.0 },
     pub login_enabled: bool = false,
     pub update_state: UpdateUiState = .Idle,
     pub status_note: str = "",
@@ -144,6 +146,77 @@ pub fn TrayState.has_available_update(s: TrayState) -> bool {
     s.update_state is .Available { .. }
 }
 
+/// Native macOS Liquid Glass / popover backdrop configuration for the floating panel.
+pub fn popover_glass_knobs() -> ui.GlassKnobs {
+    ui.GlassKnobs {
+        glass_opacity: 1.0,
+        frost_opacity: 0.25,
+        tint_alpha: 0.22,
+        corner_radius: PANEL_CORNER_R,
+        tint_rgb: 0x0f1216u32,
+        style: ui.GlassStyle.Regular,
+        appearance: ui.GlassAppearance.Dark,
+    }
+}
+
+/// Normalizes Blood Hex API version tags (for example `"api-v6"` -> `"v6"`, `"6"` -> `"v6"`).
+pub fn format_hex_version_tag(ver: str) -> str {
+    let trimmed = ver.trim()
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let clean = if trimmed.starts_with("api-") {
+        trimmed[4u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if clean.len() == 0u64 {
+        return ""
+    }
+    if clean.starts_with("v") || clean.starts_with("V") {
+        clean.clone()
+    } else {
+        "v$clean"
+    }
+}
+
+priv fn has_update_banner(s: TrayState) -> bool {
+    s.update_state is .Available { .. } || s.update_state is .Updating
+}
+
+priv fn has_notice_callout(s: TrayState) -> bool {
+    s.live.last_heartbeat_err.len() > 0u64
+        || s.update_state is .Failed { .. }
+        || s.status_note.len() > 0u64
+}
+
+/// Computes the exact logical popover height for the current state so nothing ever clips.
+pub fn popover_height(s: TrayState) -> f32 {
+    let h = PANEL_BASE_H
+    if has_update_banner(s) {
+        h += UPDATE_BANNER_EXTRA_H
+    }
+    if s.live.outbox_len > 0u64 {
+        h += OUTBOX_ROW_EXTRA_H
+    }
+    if has_notice_callout(s) {
+        h += NOTICE_BOX_EXTRA_H
+    }
+    h
+}
+
+/// Computes the bottom-left screen origin from the top-anchored `s.anchor` point.
+pub fn popover_origin(s: TrayState) -> ui.app.Point {
+    let y = s.anchor.y - popover_height(s)
+    ui.app.Point { x: s.anchor.x, y: if y < 12.0 { 12.0 } else { y } }
+}
+
+pub fn close_popover(mut s: TrayState) {
+    s.popover_open = false
+    s.popover_seen_focus = false
+    s.popover_glass_ready = false
+}
+
 /// Pure message reducer keeping UI transitions cleanly unit-testable offline.
 pub fn apply_tray_ui_msg(mut s: TrayState, move msg: TrayMsg) -> TrayEffect {
     match move msg {
@@ -151,19 +224,18 @@ pub fn apply_tray_ui_msg(mut s: TrayState, move msg: TrayMsg) -> TrayEffect {
             s.anchor = ui.app.Point { x: anchor_x, y: anchor_y }
             s.popover_open = !s.popover_open
             s.popover_seen_focus = false
+            s.popover_glass_ready = false
             .None
         },
         .DismissPopover => {
-            s.popover_open = false
-            s.popover_seen_focus = false
+            close_popover(mut s)
             .None
         },
         .WindowFocusChanged { focused } => {
             if focused {
                 s.popover_seen_focus = true
             } else if s.popover_seen_focus {
-                s.popover_open = false
-                s.popover_seen_focus = false
+                close_popover(mut s)
             }
             .None
         },
@@ -229,128 +301,556 @@ pub fn apply_tray_ui_msg(mut s: TrayState, move msg: TrayMsg) -> TrayEffect {
             .None
         },
         .OpenLogs => .OpenLogs,
-        .Quit => .Quit,
+        .Quit => {
+            close_popover(mut s)
+            .Quit
+        },
     }
 }
 
-priv fn hex_status_line(h: hexstream.HexHealthStatus) -> str {
+/// Cool slate OKLCH dark palette matching Blood `ui.tokens.DARK_TONES` / `DARK_INKS`.
+priv struct TrayPalette {
+    root_opaque: ui.Color,
+    card_opaque: ui.Color,
+    root_bg: ui.Color,
+    root_rim: ui.Color,
+    card_bg: ui.Color,
+    card_rim: ui.Color,
+    tile_bg: ui.Color,
+    tile_hover: ui.Color,
+    tile_press: ui.Color,
+    row_hover: ui.Color,
+    row_press: ui.Color,
+    hairline: ui.Color,
+    chip_bg: ui.Color,
+    text: ui.Color,
+    secondary: ui.Color,
+    muted: ui.Color,
+    ok: ui.Color,
+    warn: ui.Color,
+    danger: ui.Color,
+    link: ui.Color,
+    neutral_dot: ui.Color,
+    switch_on: ui.Color,
+    switch_off: ui.Color,
+    thumb: ui.Color,
+    ink_on_link: ui.Color,
+}
+
+priv fn tray_palette() -> TrayPalette {
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let root_opaque = ui.Color.from_rgb(0x0f1216u32, 1.0)
+    let card_opaque = ui.Color.from_rgb(0x181d24u32, 1.0)
+    TrayPalette {
+        root_opaque,
+        card_opaque,
+        root_bg: root_opaque.with_alpha(0.72),
+        root_rim: white.with_alpha(0.025),
+        card_bg: card_opaque.with_alpha(0.88),
+        card_rim: white.with_alpha(0.015),
+        tile_bg: ui.Color.from_rgb(0x222832u32, 0.88),
+        tile_hover: ui.Color.from_rgb(0x2c3441u32, 0.94),
+        tile_press: ui.Color.from_rgb(0x36404fu32, 0.98),
+        row_hover: ui.Color.over_srgb(card_opaque, white, 0.06),
+        row_press: ui.Color.over_srgb(card_opaque, white, 0.11),
+        hairline: white.with_alpha(0.012),
+        chip_bg: ui.Color.over_srgb(card_opaque, white, 0.08),
+        text: ui.Color.from_rgb(0xf0f3f7u32, 1.0),
+        secondary: ui.Color.from_rgb(0xa6aeb9u32, 1.0),
+        muted: ui.Color.from_rgb(0x8c95a3u32, 1.0),
+        ok: ui.Color.from_rgb(0x7ccd8eu32, 1.0),
+        warn: ui.Color.from_rgb(0xe0ae57u32, 1.0),
+        danger: ui.Color.from_rgb(0xfb9890u32, 1.0),
+        link: ui.Color.from_rgb(0x93baedu32, 1.0),
+        neutral_dot: ui.Color.from_rgb(0x9aa2b0u32, 1.0),
+        switch_on: ui.Color.from_rgb(0x34c759u32, 1.0),
+        switch_off: ui.Color.over_srgb(card_opaque, white, 0.16),
+        thumb: white,
+        ink_on_link: root_opaque,
+    }
+}
+
+priv fn state_accent(p: TrayPalette, vis: TrayVisualState) -> ui.Color {
+    match vis {
+        .Standby => p.ok,
+        .Recording => p.danger,
+        .Paused => p.warn,
+        .Error => p.warn,
+        .Stopped => p.neutral_dot,
+    }
+}
+
+priv fn hex_headline(h: hexstream.HexHealthStatus, p: TrayPalette) -> (str, str, ui.Color) {
     if !h.hex_running {
-        return "Not running"
+        return ("mic.slash", "Not running", p.muted)
     }
     if h.active_meeting_id.len() > 0u64 {
-        return "Recording (${h.active_meeting_id})"
+        return ("waveform", "Recording", p.danger)
     }
     if h.model_loaded {
-        if h.model_name.len() > 0u64 {
-            return "Ready · ${h.model_name}"
-        }
-        return "Ready"
+        let vtag = format_hex_version_tag(h.hex_version)
+        let status = if vtag.len() > 0u64 { "Ready · $vtag" } else { "Ready" }
+        return ("mic.fill", status, p.ok)
     }
-    "Running (no model loaded)"
+    ("mic.fill", "No model", p.warn)
+}
+
+priv fn hex_detail(h: hexstream.HexHealthStatus) -> str {
+    if !h.hex_running {
+        return "Open Blood Hex to enable capture"
+    }
+    if h.active_meeting_id.len() > 0u64 {
+        return ui.tokens.fit("Meeting ${h.active_meeting_id}", DETAIL_FIT_COLS, .Middle)
+    }
+    if h.model_loaded && h.model_name.len() > 0u64 {
+        return ui.tokens.fit(h.model_name, DETAIL_FIT_COLS, .Middle)
+    }
+    if h.model_loaded {
+        return "Waiting for capture command"
+    }
+    "Load an ASR model in Blood Hex"
+}
+
+priv fn bridge_headline(s: hexstream.BridgeLiveState, p: TrayPalette) -> (str, ui.Color) {
+    if !s.bridge_running {
+        return ("Stopped", p.muted)
+    }
+    if s.paused {
+        return ("Paused", p.warn)
+    }
+    if s.last_heartbeat_err.len() > 0u64 {
+        return ("Reconnecting", p.warn)
+    }
+    if s.capture_mode == .Active {
+        return ("Streaming", p.danger)
+    }
+    if s.connected {
+        return ("Connected", p.ok)
+    }
+    ("Connecting", p.warn)
 }
 
 priv fn short_server_label(url: str) -> str {
     if url.len() == 0u64 {
-        return "Not paired"
+        return "Run hexstream pair to connect"
     }
     let clean = url.replace("https://", "").replace("http://", "")
-    hexstream.trim_end_byte(clean, '/')
+    let host = hexstream.trim_end_byte(clean, '/')
+    ui.tokens.fit(host, DETAIL_FIT_COLS, .Middle)
 }
 
-priv fn draw_header(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
+priv fn update_row_trailing(u: UpdateUiState, p: TrayPalette) -> (str, ui.Color) {
+    match u {
+        .Idle => ("", p.muted),
+        .Checking => ("Checking…", p.muted),
+        .UpToDate => ("Up to date", p.muted),
+        .Available { version, .. } => ("v$version ready", p.link),
+        .Updating => ("Installing…", p.link),
+        .Failed { .. } => ("Retry", p.warn),
+    }
+}
+
+priv fn notice_content(s: TrayState, p: TrayPalette) -> (bool, str, ui.Color) {
+    if s.live.last_heartbeat_err.len() > 0u64 {
+        return (true, ui.tokens.fit(s.live.last_heartbeat_err, NOTICE_FIT_COLS, .Right), p.warn)
+    }
+    match s.update_state {
+        .Failed { message } => {
+            let txt = if message.len() > 0u64 { message } else { "Update check failed" }
+            return (true, ui.tokens.fit(txt, NOTICE_FIT_COLS, .Right), p.warn)
+        },
+        _ => (),
+    }
+    (false, ui.tokens.fit(s.status_note, NOTICE_FIT_COLS, .Right), p.secondary)
+}
+
+priv fn draw_hairline(mut v: ui.View<TrayMsg>, key: str, color: ui.Color, inset_x: f32) {
+    let wrap_st = v.style(ui.Style { pad: ui.Insets.xy(inset_x, 0.0) })
+    let line_st = v.style(ui.Style { bg: .Some(color), corners: .Sharp })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: wrap_st }) { mut v =>
+        v.decorative()
+        v.rect("ln", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+    }
+}
+
+priv fn draw_header(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
     let vis = derive_visual_state(s.live)
+    let accent = state_accent(p, vis)
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+        color: .Some(p.text),
+    })
+    let ver_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        color: .Some(p.muted),
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.root_opaque, accent, 0.14)),
+        border_w: 1.0,
+        border: .Some(ui.Color.over_srgb(p.root_opaque, accent, 0.30)),
+        corners: .Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(accent), corners: .Circle })
+    let pill_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(accent),
+    })
     v.row("hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
         v.row("hdr_left", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-            ui.kit.badge(mut v, "state_badge", vis.label(), vis.badge_tone(), theme)
-            v.label("v${hexstream.VERSION}")
+            v.system_symbol("brand_ico", "hexagon.fill", 18.0, 15.0, ui.FACE_SEMIBOLD, .Color { color: accent })
+            v.decorative()
+            v.text("brand_name", "Hexstream", title_st)
+            v.text("brand_ver", "v${hexstream.VERSION}", ver_st)
         }
-        match s.update_state {
-            .Available { version, .. } => {
-                ui.kit.button(
-                    mut v,
-                    "upd_pill",
-                    "Update $version",
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
-                    theme,
-                    .ApplyUpdate,
-                )
-            },
-            .Checking => v.label("Checking..."),
-            .Updating => v.label("Updating..."),
-            .UpToDate => v.label("Up to date"),
-            .Failed { .. } => v.label("Update failed"),
-            .Idle => (),
+        v.row("status_pill", ui.Box { w: .Hug, align: .Center, gap: 5.0, style: pill_st }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+            v.decorative()
+            v.text("lbl", vis.label(), pill_txt_st)
         }
     }
 }
 
-priv fn draw_hex_row(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
-    ui.kit.card_toned(mut v, "hex_card", .Elevated, theme) { mut v =>
-        v.col("hex_col", ui.Box { gap: 4.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "hex_hdr", "Blood Hex", theme)
-            v.label(hex_status_line(s.live.hex_health))
-            if s.live.hex_health.hex_version.len() > 0u64 {
-                v.label("API ${s.live.hex_health.hex_version}")
+priv fn draw_update_banner(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    let (label, can_install) = match s.update_state {
+        .Available { version, .. } => ("Update v$version available", true),
+        .Updating => ("Installing update…", false),
+        _ => return,
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.root_opaque, p.link, 0.14)),
+        border_w: 1.0,
+        border: .Some(ui.Color.over_srgb(p.root_opaque, p.link, 0.30)),
+        corners: .Squircle,
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        color: .Some(p.text),
+    })
+    v.row("upd_banner", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0, style: card_st }) { mut v =>
+        v.row("upd_left", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.system_symbol("ico", "arrow.down.circle.fill", 16.0, 14.0, ui.FACE_MEDIUM, .Color { color: p.link })
+            v.decorative()
+            v.text("msg", label, txt_st)
+        }
+        if can_install {
+            let btn_st = v.style(ui.Style {
+                bg: .Some(p.link),
+                hover_bg: .Some(ui.Color.over_srgb(p.link, ui.Color.from_rgb(0xffffffu32, 1.0), 0.14)),
+                pressed_bg: .Some(ui.Color.over_srgb(p.link, ui.Color.from_rgb(0x000000u32, 1.0), 0.12)),
+                corners: .Capsule,
+                pad: ui.Insets.xy(10.0, 4.0),
+            })
+            let btn_txt_st = v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                color: .Some(p.ink_on_link),
+            })
+            v.row("btn_install_update", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, style: btn_st }) { mut v =>
+                v.on_click(.ApplyUpdate)
+                v.describe_label("Install update")
+                v.text("lbl", "Install", btn_txt_st)
             }
         }
     }
 }
 
-priv fn draw_bridge_row(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
-    let srv = short_server_label(s.live.server_url)
-    let filter_lbl = s.live.channel_filter.as_str()
-    ui.kit.card_toned(mut v, "srv_card", .Default, theme) { mut v =>
-        v.col("srv_col", ui.Box { gap: 4.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "srv_hdr", "Bridge · $filter_lbl", theme)
-            v.label(srv)
-            if s.live.outbox_len > 0u64 {
-                v.label("Outbox pending: ${s.live.outbox_len}")
+priv fn draw_hex_section(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    let (sym, status_txt, status_col) = hex_headline(s.live.hex_health, p)
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(p.text),
+    })
+    let stat_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(status_col),
+    })
+    let det_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        color: .Some(p.secondary),
+    })
+    v.col("hex_sec", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.row("hex_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("hex_lbl", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.system_symbol("ico", sym, 15.0, 12.5, ui.FACE_MEDIUM, .Color { color: status_col })
+                v.decorative()
+                v.text("name", "Blood Hex", hdr_st)
             }
-            if s.live.last_heartbeat_err.len() > 0u64 {
-                v.label(s.live.last_heartbeat_err)
-            } else if s.status_note.len() > 0u64 {
-                v.label(s.status_note)
+            v.text("stat", status_txt, stat_st)
+        }
+        v.text("detail", hex_detail(s.live.hex_health), det_st)
+    }
+}
+
+priv fn draw_bridge_section(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    let (stat_txt, stat_col) = bridge_headline(s.live, p)
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(p.text),
+    })
+    let stat_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(stat_col),
+    })
+    let det_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        color: .Some(p.secondary),
+    })
+    let tag_st = v.style(ui.Style {
+        bg: .Some(p.chip_bg),
+        corners: .Capsule,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let tag_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MEDIUM),
+        color: .Some(p.secondary),
+    })
+    v.col("bridge_sec", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.row("br_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("br_lbl", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.system_symbol("ico", "dot.radiowaves.left.and.right", 15.0, 12.5, ui.FACE_MEDIUM, .Color { color: stat_col })
+                v.decorative()
+                v.text("name", "Bridge", hdr_st)
+                v.row("ch_tag", ui.Box { w: .Hug, align: .Center, style: tag_st }) { mut v =>
+                    v.text("lbl", s.live.channel_filter.as_str(), tag_txt_st)
+                }
+            }
+            v.text("stat", stat_txt, stat_st)
+        }
+        v.text("detail", short_server_label(s.live.server_url), det_st)
+        if s.live.outbox_len > 0u64 {
+            let ob_st = v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+                color: .Some(p.warn),
+            })
+            v.row("outbox_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.system_symbol("ico", "tray.and.arrow.up", 13.0, 11.0, ui.FACE_MEDIUM, .Color { color: p.warn })
+                v.decorative()
+                v.text("lbl", "${s.live.outbox_len} pending in outbox", ob_st)
             }
         }
     }
 }
 
-priv fn draw_actions(s: TrayState, theme: ui.tokens.Theme, mut v: ui.View<TrayMsg>) {
-    let pause_lbl = if s.live.paused { "Resume" } else { "Pause" }
-    let sm_sec = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
-    let sm_ghost = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }
-    v.col("actions", ui.Box { gap: 8.0 }) { mut v =>
-        v.row("act_row1", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-            ui.kit.switch_compact(mut v, "login_sw", "Start at Login", s.login_enabled, .ToggleLogin, theme)
-            ui.kit.button(mut v, "btn_logs", "Logs", sm_ghost, theme, .OpenLogs)
+priv fn draw_status_card(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg),
+        border_w: 1.0,
+        border: .Some(p.card_rim),
+        corners: .Squircle,
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 12.0),
+    })
+    v.col("status_card", ui.Box { w: .Fill, gap: 10.0, style: card_st }) { mut v =>
+        draw_hex_section(s, p, mut v)
+        draw_hairline(mut v, "sec_div", p.hairline, 0.0)
+        draw_bridge_section(s, p, mut v)
+    }
+}
+
+priv fn draw_notice_box(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    if !has_notice_callout(s) {
+        return
+    }
+    let (is_err, text, col) = notice_content(s, p)
+    let sym = if is_err { "exclamationmark.triangle.fill" } else { "info.circle.fill" }
+    let bg = if is_err { ui.Color.over_srgb(p.root_opaque, p.warn, 0.12) } else { p.card_bg }
+    let border = if is_err { ui.Color.over_srgb(p.root_opaque, p.warn, 0.28) } else { p.card_rim }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg),
+        border_w: 1.0,
+        border: .Some(border),
+        corners: .Squircle,
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        color: .Some(col),
+    })
+    v.row("notice_box", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: box_st }) { mut v =>
+        v.system_symbol("ico", sym, 14.0, 12.0, ui.FACE_MEDIUM, .Color { color: col })
+        v.decorative()
+        v.text("msg", text, txt_st)
+    }
+}
+
+priv fn draw_action_tile(
+    mut v: ui.View<TrayMsg>,
+    key: str,
+    symbol: str,
+    label: str,
+    bg: ui.Color,
+    hover_bg: ui.Color,
+    pressed_bg: ui.Color,
+    border: ui.Color,
+    ink: ui.Color,
+    move msg: TrayMsg,
+) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover_bg),
+        pressed_bg: .Some(pressed_bg),
+        border_w: 1.0,
+        border: .Some(border),
+        corners: .Squircle,
+        radius: 9.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        color: .Some(ink),
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, gap: 6.0, style: tile_st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.system_symbol("ico", symbol, 14.0, 12.0, ui.FACE_MEDIUM, .Color { color: ink })
+        v.decorative()
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+priv fn draw_action_bar(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    let paused = s.live.paused
+    let p_bg = if paused { ui.Color.over_srgb(p.card_opaque, p.warn, 0.16) } else { p.tile_bg }
+    let p_hv = if paused { ui.Color.over_srgb(p.card_opaque, p.warn, 0.24) } else { p.tile_hover }
+    let p_pr = if paused { ui.Color.over_srgb(p.card_opaque, p.warn, 0.32) } else { p.tile_press }
+    let p_bd = if paused { ui.Color.over_srgb(p.card_opaque, p.warn, 0.34) } else { p.card_rim }
+    let p_ink = if paused { p.warn } else { p.text }
+    let p_sym = if paused { "play.fill" } else { "pause.fill" }
+    let p_lbl = if paused { "Resume" } else { "Pause" }
+    v.row("action_bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+        draw_action_tile(mut v, "btn_pause", p_sym, p_lbl, p_bg, p_hv, p_pr, p_bd, p_ink, .PauseResume)
+        draw_action_tile(mut v, "btn_restart", "arrow.clockwise", "Restart", p.tile_bg, p.tile_hover, p.tile_press, p.card_rim, p.text, .RestartBridge)
+        draw_action_tile(mut v, "btn_logs", "doc.text", "Logs", p.tile_bg, p.tile_hover, p.tile_press, p.card_rim, p.text, .OpenLogs)
+    }
+}
+
+priv fn draw_inline_switch(checked: bool, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    let track_bg = if checked { p.switch_on } else { p.switch_off }
+    let left_pad: f32 = if checked { SWITCH_W - SWITCH_THUMB - 2.0 } else { 2.0 }
+    let right_pad: f32 = if checked { 2.0 } else { SWITCH_W - SWITCH_THUMB - 2.0 }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg),
+        corners: .Capsule,
+        pad: ui.Insets { left: left_pad, top: 2.0, right: right_pad, bottom: 2.0 },
+        animate: true,
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(p.thumb),
+        corners: .Circle,
+        shadow_blur: 2.0,
+        shadow_dy: 0.5,
+        shadow_alpha: 0.25,
+        animate: true,
+    })
+    v.row("sw_track", ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: SWITCH_H }, align: .Center, style: track_st }) { mut v =>
+        v.decorative()
+        v.rect("thumb", ui.Box { w: .Fixed { pt: SWITCH_THUMB }, h: .Fixed { pt: SWITCH_THUMB }, style: thumb_st })
+    }
+}
+
+priv fn draw_footer_group(s: TrayState, p: TrayPalette, mut v: ui.View<TrayMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card_bg),
+        border_w: 1.0,
+        border: .Some(p.card_rim),
+        corners: .Squircle,
+        radius: 10.0,
+        pad: ui.Insets.all(4.0),
+    })
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(p.row_hover),
+        pressed_bg: .Some(p.row_press),
+        corners: .Squircle,
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let quit_st = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.over_srgb(p.card_opaque, p.danger, 0.14)),
+        pressed_bg: .Some(ui.Color.over_srgb(p.card_opaque, p.danger, 0.22)),
+        corners: .Squircle,
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(p.text),
+    })
+    let quit_lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(p.danger),
+    })
+    let kbd_st = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MONO),
+        color: .Some(p.muted),
+    })
+    let (upd_txt, upd_col) = update_row_trailing(s.update_state, p)
+    let upd_tr_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        color: .Some(upd_col),
+    })
+    let upd_msg: TrayMsg = if s.update_state is .Available { .. } { .ApplyUpdate } else { .ManualUpdateCheck }
+
+    v.col("footer_group", ui.Box { w: .Fill, gap: 0.0, style: card_st }) { mut v =>
+        v.row("row_login", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: row_st }) { mut v =>
+            v.on_click(.ToggleLogin)
+            v.describe_switch(s.login_enabled)
+            v.describe_label("Start at Login")
+            v.row("left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.system_symbol("ico", "laptopcomputer", 15.0, 12.5, ui.FACE_MEDIUM, .Color { color: p.secondary })
+                v.decorative()
+                v.text("lbl", "Start at Login", lbl_st)
+            }
+            draw_inline_switch(s.login_enabled, p, mut v)
         }
-        v.row("act_row2", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            ui.kit.button(mut v, "btn_pause", pause_lbl, sm_sec, theme, .PauseResume)
-            ui.kit.button(mut v, "btn_restart", "Restart", sm_sec, theme, .RestartBridge)
-            ui.kit.button(mut v, "btn_upd", "Updates", sm_ghost, theme, .ManualUpdateCheck)
-            ui.kit.button(
-                mut v,
-                "btn_quit",
-                "Quit",
-                ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
-                theme,
-                .Quit,
-            )
+        draw_hairline(mut v, "foot_div1", p.hairline, 10.0)
+        v.row("row_updates", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: row_st }) { mut v =>
+            v.on_click(move upd_msg)
+            v.describe_label("Check for Updates")
+            v.row("left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.system_symbol("ico", "arrow.down.circle", 15.0, 12.5, ui.FACE_MEDIUM, .Color { color: p.secondary })
+                v.decorative()
+                v.text("lbl", "Check for Updates", lbl_st)
+            }
+            if upd_txt.len() > 0u64 {
+                v.text("trail", upd_txt, upd_tr_st)
+            }
+        }
+        draw_hairline(mut v, "foot_div2", p.hairline, 10.0)
+        v.row("row_quit", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: quit_st }) { mut v =>
+            v.on_click(.Quit)
+            v.describe_label("Quit Hexstream")
+            v.row("left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.system_symbol("ico", "power", 15.0, 12.5, ui.FACE_MEDIUM, .Color { color: p.danger })
+                v.decorative()
+                v.text("lbl", "Quit Hexstream", quit_lbl_st)
+            }
+            v.text("kbd", "⌘Q", kbd_st)
         }
     }
 }
 
-/// Renders the compact Blood `pkg/ui` dark popover panel (~308x268 pt).
+/// Renders the native Blood `pkg/ui` Liquid Glass popover panel (`340` pt wide, dynamic height).
 pub fn draw_popover(s: TrayState, mut v: ui.View<TrayMsg>) {
-    let theme = ui.tokens.Theme.Dark
-    let tok = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(tok.bg), pad: ui.Insets.all(12.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
-        v.on_key(.Escape, ui.Mods {}, .DismissPopover)
-        draw_header(s, theme, mut v)
-        draw_hex_row(s, theme, mut v)
-        draw_bridge_row(s, theme, mut v)
-        ui.kit.divider_h(mut v, "div", theme)
-        draw_actions(s, theme, mut v)
+    let p = tray_palette()
+    let root = v.style(ui.Style {
+        bg: .Some(p.root_bg),
+        border_w: 1.0,
+        border: .Some(p.root_rim),
+        corners: .Squircle,
+        radius: PANEL_CORNER_R,
+        pad: ui.Insets.all(14.0),
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .DismissPopover)
+        v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+        draw_header(s, p, mut v)
+        draw_update_banner(s, p, mut v)
+        draw_status_card(s, p, mut v)
+        draw_notice_box(s, p, mut v)
+        draw_action_bar(s, p, mut v)
+        draw_footer_group(s, p, mut v)
     }
 }

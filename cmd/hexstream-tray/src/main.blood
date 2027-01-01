@@ -168,8 +168,7 @@ priv fn execute_tray_effect(
             }
         },
         .Quit => {
-            state.popover_open = false
-            state.popover_seen_focus = false
+            close_popover(mut state)
             std.sync.Shared.with(stop_flag, |flag| flag.store(true, .Release))
         },
     }
@@ -213,6 +212,9 @@ priv fn drain_and_apply_pending(
                 dirty = true
             },
             .Ok(.ShowRequested) => {
+                if !state.popover_open {
+                    state.popover_glass_ready = false
+                }
                 state.popover_open = true
                 state.popover_seen_focus = false
                 dirty = true
@@ -252,16 +254,18 @@ priv fn drain_and_apply_pending(
 priv fn declare_tray_shell(state: TrayState, mut sh: ui.app.Shell<TrayWin, TrayMsg>) {
     // Zero windows declared when closed = 0 MB Metal/GPU memory while idle.
     if state.popover_open {
+        let panel_h = popover_height(state)
+        let origin = popover_origin(state)
         sh.window_with(
             .Popover,
             "Hexstream",
             ui.app.WindowSpec {
                 kind: .FloatingPanel {
-                    size: ui.Size { w: PANEL_W, h: PANEL_H },
-                    origin: .Some(state.anchor),
+                    size: ui.Size { w: PANEL_W, h: panel_h },
+                    origin: .Some(origin),
                     focus: .Activating,
                     close: .Close,
-                    visible: true,
+                    visible: state.popover_glass_ready,
                 },
                 theme: .Dark,
             },
@@ -270,6 +274,9 @@ priv fn declare_tray_shell(state: TrayState, mut sh: ui.app.Shell<TrayWin, TrayM
         sh.on_change(|info: ui.WindowInfo| -> TrayMsg {
             .WindowFocusChanged { focused: info.focused }
         })
+        if !state.popover_glass_ready {
+            sh.frame()
+        }
     }
     sh.on_quit(.Quit)
     sh.every("update_check", std.time.Duration { ns: 21_600_000_000_000 }, .PassiveUpdateCheck)
@@ -367,6 +374,14 @@ priv fn run_tray_loop(
             if !keep || std.sync.Shared.with(stop_flag, |flag| flag.load(.Acquire)) {
                 runner.request_quit()
                 break
+            }
+            if state.popover_open && !state.popover_glass_ready {
+                let _ = runner.with_window(.Popover, |mut w: ui.Window| {
+                    let _ = w.set_glass(popover_glass_knobs())
+                })
+                state.popover_glass_ready = true
+            } else if !state.popover_open {
+                state.popover_glass_ready = false
             }
         }
         std.sync.Shared.with(stop_flag, |flag| flag.store(true, .Release))

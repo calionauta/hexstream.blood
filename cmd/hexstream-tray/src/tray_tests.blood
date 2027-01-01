@@ -1,5 +1,79 @@
 namespace hexstream.tray
 
+priv fn sample_release_info() -> hexstream.ReleaseInfo {
+    hexstream.ReleaseInfo {
+        tag: "v9.9.9",
+        version: "9.9.9",
+        asset_name: "hexstream-aarch64-apple-darwin.tar.gz",
+        asset_url: "https://example.com/a.tar.gz",
+        checksums_url: "https://example.com/SHA256SUMS.txt",
+        html_url: "https://example.com/r",
+    }
+}
+
+priv fn assert_control_inside(
+    scene: ui.Scene<TrayMsg>,
+    id: ui.Id,
+    panel_h: f32,
+) {
+    let rect_opt = scene.rect_of(id)
+    assert rect_opt is .Some(_)
+    if rect_opt is .Some(r) {
+        assert r.w >= 44.0
+        assert r.h >= 24.0
+        assert r.x >= 0.0
+        assert r.y >= 0.0
+        assert r.right() <= PANEL_W
+        assert r.bottom() <= panel_h
+    }
+}
+
+priv fn assert_popover_layout_clean(state: TrayState, expect_install_btn: bool) {
+    let h = popover_height(state)
+    let scene = ui.Scene.new<TrayMsg>(PANEL_W, h)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.TestText.default_fractional()
+    let _ = scene.step_with(
+        state,
+        mut shell,
+        text,
+        |s: TrayState, mut v: ui.View<TrayMsg>| {
+            draw_popover(s, mut v)
+        },
+    )
+    assert shell.presented > 0u64
+    assert scene.node_count() > 0u64
+
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig.strict())
+    if findings.len() > 0u64 {
+        let f = findings[0u64]
+        dbg("${f.rule.slug()}: ${f.detail} (m=${f.measured} lim=${f.limit})")
+    }
+    assert findings.len() == 0u64
+
+    let contrast_findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark }, mut contrast_findings)
+    if contrast_findings.len() > 0u64 {
+        let cf = contrast_findings[0u64]
+        dbg("${cf.rule.slug()}: ${cf.detail} (m=${cf.measured} lim=${cf.limit})")
+    }
+    assert contrast_findings.len() == 0u64
+
+    let root = ui.key("root")
+    let actions = root.child("action_bar")
+    let footer = root.child("footer_group")
+    assert_control_inside(scene, actions.child("btn_pause"), h)
+    assert_control_inside(scene, actions.child("btn_restart"), h)
+    assert_control_inside(scene, actions.child("btn_logs"), h)
+    assert_control_inside(scene, footer.child("row_login"), h)
+    assert_control_inside(scene, footer.child("row_updates"), h)
+    assert_control_inside(scene, footer.child("row_quit"), h)
+    if expect_install_btn {
+        assert_control_inside(scene, root.child("upd_banner").child("btn_install_update"), h)
+    }
+}
+
 test "derive_visual_state and tooltip map all bridge states cleanly" {
     let s = hexstream.BridgeLiveState.empty("tray", 10u64)
     assert derive_visual_state(s) == .Stopped
@@ -24,29 +98,71 @@ test "derive_visual_state and tooltip map all bridge states cleanly" {
     assert derive_tooltip(s).contains("timeout")
 }
 
-test "apply_tray_ui_msg handles lazy popover toggle pause restart login update and quit" {
+test "format_hex_version_tag and dynamic popover geometry scale cleanly" {
+    assert format_hex_version_tag("api-v6") == "v6"
+    assert format_hex_version_tag("v7") == "v7"
+    assert format_hex_version_tag("6") == "v6"
+    assert format_hex_version_tag("") == ""
+    assert format_hex_version_tag("api-") == ""
+
+    let base_live = hexstream.BridgeLiveState.empty("tray", 10u64)
+    base_live.bridge_running = true
+    base_live.connected = true
+    let s = TrayState.new(base_live, true)
+    s.anchor = ui.app.Point { x: 800.0, y: 900.0 }
+
+    let h_base = popover_height(s)
+    assert h_base == PANEL_BASE_H
+    assert popover_origin(s).y == 900.0 - h_base
+
+    s.live.outbox_len = 2u64
+    assert popover_height(s) > h_base
+
+    let h_outbox = popover_height(s)
+    let info = sample_release_info()
+    s.update_state = .Available { version: info.version.clone(), info }
+    assert popover_height(s) > h_outbox
+
+    let h_upd = popover_height(s)
+    s.live.last_heartbeat_err = "network unreachable"
+    assert popover_height(s) > h_upd
+
+    s.anchor = ui.app.Point { x: 40.0, y: 100.0 }
+    assert popover_origin(s).y == 12.0
+}
+
+test "apply_tray_ui_msg handles lazy popover toggle glass reset pause login update and quit" {
     let live = hexstream.BridgeLiveState.empty("tray", 10u64)
     live.bridge_running = true
     live.connected = true
     let state = TrayState.new(live, false)
     assert !state.popover_open
+    assert !state.popover_glass_ready
 
-    assert apply_tray_ui_msg(mut state, .TogglePopover { anchor_x: 100.0, anchor_y: 700.0 }) == .None
+    assert apply_tray_ui_msg(mut state, .TogglePopover { anchor_x: 100.0, anchor_y: 800.0 }) == .None
     assert state.popover_open
     assert !state.popover_seen_focus
+    assert !state.popover_glass_ready
     assert state.anchor.x == 100.0
+    assert state.anchor.y == 800.0
+
+    state.popover_glass_ready = true
     assert apply_tray_ui_msg(mut state, .WindowFocusChanged { focused: false }) == .None
     assert state.popover_open
+    assert state.popover_glass_ready
     assert apply_tray_ui_msg(mut state, .WindowFocusChanged { focused: true }) == .None
     assert state.popover_seen_focus
     assert apply_tray_ui_msg(mut state, .WindowFocusChanged { focused: false }) == .None
     assert !state.popover_open
     assert !state.popover_seen_focus
+    assert !state.popover_glass_ready
 
-    assert apply_tray_ui_msg(mut state, .TogglePopover { anchor_x: 100.0, anchor_y: 700.0 }) == .None
+    assert apply_tray_ui_msg(mut state, .TogglePopover { anchor_x: 100.0, anchor_y: 800.0 }) == .None
+    state.popover_glass_ready = true
     assert state.popover_open
     assert apply_tray_ui_msg(mut state, .DismissPopover) == .None
     assert !state.popover_open
+    assert !state.popover_glass_ready
 
     assert apply_tray_ui_msg(mut state, .PauseResume) == .SendBridgeAction { action: .Pause }
     assert state.live.paused
@@ -56,14 +172,7 @@ test "apply_tray_ui_msg handles lazy popover toggle pause restart login update a
     assert apply_tray_ui_msg(mut state, .ToggleLogin) == .SetLoginEnabled { enabled: true }
     assert state.login_enabled
 
-    let info = hexstream.ReleaseInfo {
-        tag: "v0.2.1",
-        version: "0.2.1",
-        asset_name: "hexstream-aarch64-apple-darwin.tar.gz",
-        asset_url: "https://example.com/a.tar.gz",
-        checksums_url: "https://example.com/SHA256SUMS.txt",
-        html_url: "https://example.com/r",
-    }
+    let info = sample_release_info()
     assert apply_tray_ui_msg(mut state, .PassiveUpdateCheck) == .CheckUpdates
     assert apply_tray_ui_msg(mut state, .UpdateCheckFinished { result: .Ok(.Some(info.clone())) }) == .None
     assert state.has_available_update()
@@ -71,21 +180,71 @@ test "apply_tray_ui_msg handles lazy popover toggle pause restart login update a
     assert apply_tray_ui_msg(mut state, .Quit) == .Quit
 }
 
-test "draw_popover renders cleanly in headless Dark mode" {
-    let live = hexstream.BridgeLiveState.empty("tray", 99u64)
+test "draw_popover passes strict layout, contrast, and bounds audits across all states" {
+    // 1. Standby matching user screenshot with long model filename and domain.
+    let standby = hexstream.BridgeLiveState.empty("tray", 99u64)
+    standby.bridge_running = true
+    standby.connected = true
+    standby.server_url = "https://desdobra-app.calionauta.com"
+    standby.channel_filter = .Remote
+    standby.hex_health.hex_running = true
+    standby.hex_health.model_loaded = true
+    standby.hex_health.model_name = "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"
+    standby.hex_health.hex_version = "api-v6"
+    let s1 = TrayState.new(standby, true)
+    s1.popover_open = true
+    assert_popover_layout_clean(s1, false)
+
+    // 2. Recording with active meeting ID, pending outbox, and available update banner.
+    let rec = hexstream.BridgeLiveState.empty("tray", 99u64)
+    rec.bridge_running = true
+    rec.connected = true
+    rec.capture_mode = .Active
+    rec.server_url = "https://desdobra-app.calionauta.com"
+    rec.channel_filter = .Remote
+    rec.outbox_len = 3u64
+    rec.hex_health.hex_running = true
+    rec.hex_health.model_loaded = true
+    rec.hex_health.active_meeting_id = "mtg_20270101_weekly_sync_01928374"
+    let s2 = TrayState.new(rec, true)
+    s2.popover_open = true
+    let info = sample_release_info()
+    s2.update_state = .Available { version: info.version.clone(), info }
+    assert_popover_layout_clean(s2, true)
+
+    // 3. Paused with long heartbeat error and failed update check.
+    let err_live = hexstream.BridgeLiveState.empty("tray", 99u64)
+    err_live.bridge_running = true
+    err_live.connected = false
+    err_live.paused = true
+    err_live.server_url = "https://desdobra-app.calionauta.com"
+    err_live.last_heartbeat_err = "connection timed out waiting for TLS response from upstream server"
+    let s3 = TrayState.new(err_live, false)
+    s3.popover_open = true
+    s3.update_state = .Failed { message: "GitHub API rate limit exceeded" }
+    assert_popover_layout_clean(s3, false)
+
+    // 4. Stopped / not paired / Blood Hex not running.
+    let stopped = hexstream.BridgeLiveState.empty("tray", 99u64)
+    let s4 = TrayState.new(stopped, false)
+    s4.popover_open = true
+    assert_popover_layout_clean(s4, false)
+}
+
+test "draw_popover interactive controls and Escape shortcut route expected messages" {
+    let live = hexstream.BridgeLiveState.empty("tray", 42u64)
     live.bridge_running = true
     live.connected = true
     live.server_url = "https://app.example.com"
     live.channel_filter = .Remote
-    live.outbox_len = 2u64
     live.hex_health.hex_running = true
     live.hex_health.model_loaded = true
     live.hex_health.model_name = "parakeet"
     live.hex_health.hex_version = "api-v6"
-    let state = TrayState.new(live, true)
+    let state = TrayState.new(live, false)
     state.popover_open = true
 
-    let scene = ui.Scene.new<TrayMsg>(PANEL_W, PANEL_H)
+    let scene = ui.Scene.new<TrayMsg>(PANEL_W, popover_height(state))
     defer scene.close()
     let shell = ui.FakeShell {}
     let text = ui.TestText.default_fractional()
@@ -97,6 +256,39 @@ test "draw_popover renders cleanly in headless Dark mode" {
             draw_popover(s, mut v)
         },
     )
-    assert shell.presented > 0u64
-    assert scene.node_count() > 0u64
+
+    let login_id = ui.key("root").child("footer_group").child("row_login")
+    scene.input_with(
+        mut state,
+        .Activate { id: login_id },
+        |s: TrayState, mut v: ui.View<TrayMsg>| { draw_popover(s, mut v) },
+        |mut s: TrayState, move msg: TrayMsg, move cmds: ui.Cmds<TrayMsg>| -> ui.Cmds<TrayMsg> {
+            let _ = apply_tray_ui_msg(mut s, move msg)
+            move cmds
+        },
+    )
+    assert state.login_enabled
+
+    let pause_id = ui.key("root").child("action_bar").child("btn_pause")
+    scene.input_with(
+        mut state,
+        .Activate { id: pause_id },
+        |s: TrayState, mut v: ui.View<TrayMsg>| { draw_popover(s, mut v) },
+        |mut s: TrayState, move msg: TrayMsg, move cmds: ui.Cmds<TrayMsg>| -> ui.Cmds<TrayMsg> {
+            let _ = apply_tray_ui_msg(mut s, move msg)
+            move cmds
+        },
+    )
+    assert state.live.paused
+
+    scene.input_with(
+        mut state,
+        .Key { key: .Escape, mods: ui.Mods {} },
+        |s: TrayState, mut v: ui.View<TrayMsg>| { draw_popover(s, mut v) },
+        |mut s: TrayState, move msg: TrayMsg, move cmds: ui.Cmds<TrayMsg>| -> ui.Cmds<TrayMsg> {
+            let _ = apply_tray_ui_msg(mut s, move msg)
+            move cmds
+        },
+    )
+    assert !state.popover_open
 }
