@@ -61,7 +61,7 @@ pub fn HexTailer.new_ephemeral(meetings_dir: str) -> HexTailer {
 }
 
 /// Attaches the recursive OS watcher (`inotify`/`FSEvents`/`ReadDirectoryChangesW`) if `meetings_dir` exists.
-pub fn HexTailer.attach(mut t: HexTailer) -> bool needs { std.sys.Fs } {
+pub fn HexTailer.attach(mut t: HexTailer) -> bool needs { std.os.Libc, std.sys.Fs } {
     if t.watcher is .Some(_) {
         return true
     }
@@ -84,7 +84,7 @@ pub fn HexTailer.attach(mut t: HexTailer) -> bool needs { std.sys.Fs } {
 }
 
 /// Closes the underlying OS watcher and flushes any dirty cursor state atomically.
-pub fn HexTailer.close(move t: HexTailer) needs { std.sys.Fs, std.sys.Random } {
+pub fn HexTailer.close(move t: HexTailer) needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
     if t.persist_state && t.dirty {
         match try save_cursor_state(t.state_path, t.state) {
             .Ok(()) => (),
@@ -429,7 +429,7 @@ priv fn has_reconciled_event(events: [hexstream.SinkEvent]) -> bool {
     false
 }
 
-priv fn rescan_watcher(mut t: HexTailer) needs { std.sys.Fs, std.sys.Clock } {
+priv fn rescan_watcher(mut t: HexTailer) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let taken = std.mem.replace(mut t.watcher, .None)
     if move taken is .Some(w) {
         let _ = w.rescan()

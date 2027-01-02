@@ -4,7 +4,7 @@ pub const DEFAULT_GITHUB_REPO: str = "calionauta/hexstream.blood"
 pub const DEFAULT_GITHUB_API_BASE: str = "https://api.github.com"
 pub const SHA256SUMS_FILENAME: str = "SHA256SUMS.txt"
 
-/// Native release targets published by Blood `0.0.28` CI runners.
+/// Native release targets published by Blood `0.0.30` CI runners.
 @derive(Eq, Show, Copy)
 pub enum ReleaseTarget {
     MacOsArm64,
@@ -39,7 +39,7 @@ pub fn ReleaseTarget.from_os_arch(os_name: str, arch: str) -> Result<ReleaseTarg
             return .Ok(.MacOsArm64)
         }
         if is_x64 {
-            return .Err("macOS x86_64 prebuilt binaries are unavailable (Blood 0.0.28 only publishes macos-arm64)")
+            return .Err("macOS x86_64 prebuilt binaries are unavailable (Blood 0.0.30 only publishes macos-arm64)")
         }
         return .Err("unsupported macOS architecture '$arch'")
     }

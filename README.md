@@ -1,6 +1,6 @@
 # hexstream.blood
 
-Generic, reusable Blood `0.0.28` workspace, CLI (`hexstream`), and macOS menu bar companion (`hexstream-tray`) wrapping **Blood Hex** live meeting transcripts with zero application coupling.
+Generic, reusable Blood `0.0.30` workspace, CLI (`hexstream`), and macOS menu bar companion (`hexstream-tray`) wrapping **Blood Hex** live meeting transcripts with zero application coupling.
 
 It reads Blood Hex's local data directory strictly **read-only** (`transcript.rolling.ndjson`, `transcript.ndjson`, `manifest.json`, `local-api.json`), watches live appends with `pkg/watch` (zero busy polling), and delivers normalized transcript events through three orthogonal outputs:
 
@@ -26,7 +26,7 @@ Download prebuilt release binaries with SHA-256 verification (supports `aarch64-
 curl -fsSL https://raw.githubusercontent.com/calionauta/hexstream.blood/main/install.sh | sh
 ```
 
-Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.3.0` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
+Pin a specific version or install directory via `HEXSTREAM_VERSION=v0.3.1` and `HEXSTREAM_INSTALL_DIR=/path/to/bin`.
 
 ### CLI only (agents and headless)
 

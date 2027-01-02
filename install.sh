@@ -20,7 +20,7 @@ case "$os/$arch" in
     sha_check() { shasum -a 256 -c -; }
     ;;
   Darwin/x86_64)
-    echo "error: prebuilt macOS x86_64 binaries are unavailable (Blood 0.0.28 only publishes macos-arm64)." >&2
+    echo "error: prebuilt macOS x86_64 binaries are unavailable (Blood 0.0.30 only publishes macos-arm64)." >&2
     exit 1
     ;;
   Linux/x86_64|Linux/amd64)

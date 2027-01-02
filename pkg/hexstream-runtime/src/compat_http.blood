@@ -1,11 +1,12 @@
-// BLOOD_COMPAT_WORKAROUND(0.0.28):
+// BLOOD_COMPAT_WORKAROUND(0.0.30):
 // Incremental SSE command-stream reader using `http.HttpStream` directly for cleartext `http://`
 // endpoints while delegating `https://` and offline stub tests to `http.Client.open` + `read_body`.
 //
-// Upstream `anomalyco/blood` 0.0.28 blockers:
-// 1. `http.Client.Reactor` still triggers a `worker_violation` refusal inside threaded hosts
-//    (`http:http.bound_server_turn` at `server/server.blood:620:38`).
-// 2. `http.Tls` (`tls_service.blood:95`) is not marked `shareable`, so a `shareable layer: http.Client`
+// Upstream `anomalyco/blood` 0.0.30 blockers:
+// 1. `http.Client.Reactor` triggered a `worker_violation` refusal inside threaded hosts on 0.0.28
+//    (`http:http.bound_server_turn` at `server/server.blood:620:38`); on 0.0.30 it switched TLS to
+//    `tls.Tls` while `service http.Tls` remains non-`shareable` (re-check probe when removing).
+// 2. `http.Tls` is still not marked `shareable` in `pkg.sig` on Blood 0.0.30, so a `shareable layer: http.Client`
 //    cannot store TLS streams across `open`/`read_body`/`close_body`.
 //
 // Sunset condition:

@@ -339,7 +339,7 @@ test "standalone PushClient posts directly to url with optional token and skips 
 }
 
 test "HexTailer.new_ephemeral replays from byte 0 without modifying persisted state.json" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
         let tmp = std.test.TempDir.with_prefix("hexstream-ephemeral")?
         defer tmp.close_quiet()
         let meetings_dir = tmp.join("meetings")?
